@@ -152,130 +152,143 @@ class JarvisController:
                     # 2. Audio Processing via isolated AudioManager
                     pcm, rms = self.audio_manager.read_frame()
                     if pcm is None:
+                        if not self.audio_manager.is_available and current_state in (
+                            JarvisState.LISTENING,
+                            JarvisState.CONFIRMING_DRY_RUN,
+                        ):
+                            logger.warning(
+                                "Microphone became unavailable during active capture; resetting to IDLE."
+                            )
+                            self._reset_capture_windows()
+                            self._pending_plan = None
+                            state_manager.set_state(JarvisState.IDLE)
                         continue
 
                     # Re-read state after blocking audio read to avoid race conditions with UI/Command Palette
                     current_state = state_manager.get_state()
                     now = time.time()
 
-                    self.ui.update(volume=pcm)
+                    with self.ui.batch():
+                        self.ui.update(volume=pcm)
 
-                    # Update ignore window if Jarvis is speaking (and flush wakeword window when speech ends)
-                    if self.tts_engine.is_speaking:
-                        self.ignore_audio_until = now + self.post_speech_guard_seconds
-                        self.model.reset()
-                        self._was_speaking = True
-                    elif self._was_speaking:
-                        self.model.reset()
-                        self.ignore_audio_until = max(
-                            self.ignore_audio_until,
-                            now + self.post_speech_guard_seconds,
+                        # Update ignore window if Jarvis is speaking (and flush wakeword window when speech ends)
+                        if self.tts_engine.is_speaking:
+                            self.ignore_audio_until = (
+                                now + self.post_speech_guard_seconds
+                            )
+                            self.model.reset()
+                            self._was_speaking = True
+                        elif self._was_speaking:
+                            self.model.reset()
+                            self.ignore_audio_until = max(
+                                self.ignore_audio_until,
+                                now + self.post_speech_guard_seconds,
+                            )
+                            self._was_speaking = False
+                            self._reset_capture_windows()
+
+                        # Self-healing check using isolated AudioManager
+                        if self.audio_manager.check_dead_silence(rms, self.model):
+                            continue
+
+                        # 3. Activation Gate Evaluation
+                        # Gather context for decision making
+                        context = ActivationContext(
+                            wakeword_score=0.0,  # Will be filled in _handle_idle if needed
+                            wakeword_detected=None,
+                            is_fullscreen=self.activation_manager.is_fullscreen(),
+                            is_hotkey_pressed=self.activation_manager.is_hotkey_pressed(),
+                            current_state=current_state,
+                            timestamp=now,
+                            is_screen_locked=self.activation_manager.is_screen_locked(),
                         )
-                        self._was_speaking = False
-                        self._reset_capture_windows()
 
-                    # Self-healing check using isolated AudioManager
-                    if self.audio_manager.check_dead_silence(rms, self.model):
-                        continue
-
-                    # 3. Activation Gate Evaluation
-                    # Gather context for decision making
-                    context = ActivationContext(
-                        wakeword_score=0.0,  # Will be filled in _handle_idle if needed
-                        wakeword_detected=None,
-                        is_fullscreen=self.activation_manager.is_fullscreen(),
-                        is_hotkey_pressed=self.activation_manager.is_hotkey_pressed(),
-                        current_state=current_state,
-                        timestamp=now,
-                        is_screen_locked=self.activation_manager.is_screen_locked(),
-                    )
-
-                    # 4. State-based Logic
-                    if now < self.ignore_audio_until:
-                        self.ui.update(status="Ignoring Audio (Self-Feedback)")
-                        continue
-
-                    if current_state == JarvisState.MUTED:
-                        self.ui.update(status="MUTED")
-                        continue
-
-                    if current_state == JarvisState.SLEEPING:
-                        self.ui.update(status="SLEEPING")
-
-                        # Allow waking up via PTT only if screen is not locked
-                        if not context.is_screen_locked:
-                            action_obj = self.activation_manager.evaluate(context)
-                            if (
-                                action_obj.action_type
-                                == ActivationActionType.TRIGGER_PTT_START
-                            ):
-                                logger.info("Waking up from Sleep via PTT!")
-                                self.tray.mute_until = 0  # Clear timer if any
-                                self._preload_stt_async()
-                                if self.audio_cue_manager:
-                                    self.audio_cue_manager.play_cue(CueType.WAKE)
-                                self._enter_listening_state()
-                        continue
-
-                    if current_state == JarvisState.SUSPENDED:
-                        self._handle_suspended(context)
-                        continue
-
-                    if current_state == JarvisState.CONFIRMING_DRY_RUN:
-                        if context.is_screen_locked:
-                            logger.info(
-                                "Lock screen engaged during confirmation. Cancelling confirmation."
-                            )
-                            self.confirmation_frames = []
-                            self._pending_plan = None
-                            state_manager.set_state(JarvisState.SUSPENDED)
-                            continue
-                        if self._is_tts_busy():
-                            self.ui.update(status="Aguardando Confirmação...")
-                            continue
-                        self._handle_confirmation(pcm, rms, now)
-                        continue
-
-                    if current_state in (
-                        JarvisState.THINKING,
-                        JarvisState.EXECUTING,
-                        JarvisState.ERROR,
-                    ):
-                        self._handle_busy_state(current_state)
-                        continue
-
-                    if current_state == JarvisState.LISTENING:
-                        if context.is_screen_locked:
-                            logger.info(
-                                "Lock screen engaged during listening. Aborting listening."
-                            )
-                            self.command_frames = []
-                            self.silence_start = None
-                            state_manager.set_state(JarvisState.SUSPENDED)
-                            continue
-
-                        # PTT Check: if we are in PTT hold mode and key is released, stop
-                        action_obj = self.activation_manager.evaluate(context)
-                        if (
-                            action_obj.action_type
-                            == ActivationActionType.TRIGGER_PTT_STOP
-                        ):
-                            self._stop_listening_and_process(now)
-                            continue
-
-                        if self._is_tts_busy():
+                        # 4. State-based Logic
+                        if now < self.ignore_audio_until:
                             self.ui.update(status="Ignoring Audio (Self-Feedback)")
                             continue
 
-                        self._handle_listening(pcm, rms, now)
-                        continue
+                        if current_state == JarvisState.MUTED:
+                            self.ui.update(status="MUTED")
+                            continue
 
-                    if current_state == JarvisState.CALIBRATING:
-                        self._handle_calibration(pcm, rms, context)
-                        continue
+                        if current_state == JarvisState.SLEEPING:
+                            self.ui.update(status="SLEEPING")
 
-                    if current_state == JarvisState.IDLE:
-                        self._handle_idle(pcm, rms, context)
+                            # Allow waking up via PTT only if screen is not locked
+                            if not context.is_screen_locked:
+                                action_obj = self.activation_manager.evaluate(context)
+                                if (
+                                    action_obj.action_type
+                                    == ActivationActionType.TRIGGER_PTT_START
+                                ):
+                                    logger.info("Waking up from Sleep via PTT!")
+                                    self.tray.mute_until = 0  # Clear timer if any
+                                    self._preload_stt_async()
+                                    if self.audio_cue_manager:
+                                        self.audio_cue_manager.play_cue(CueType.WAKE)
+                                    self._enter_listening_state()
+                            continue
+
+                        if current_state == JarvisState.SUSPENDED:
+                            self._handle_suspended(context)
+                            continue
+
+                        if current_state == JarvisState.CONFIRMING_DRY_RUN:
+                            if context.is_screen_locked:
+                                logger.info(
+                                    "Lock screen engaged during confirmation. Cancelling confirmation."
+                                )
+                                self.confirmation_frames = []
+                                self._pending_plan = None
+                                state_manager.set_state(JarvisState.SUSPENDED)
+                                continue
+                            if self._is_tts_busy():
+                                self.ui.update(status="Aguardando Confirmação...")
+                                continue
+                            self._handle_confirmation(pcm, rms, now)
+                            continue
+
+                        if current_state in (
+                            JarvisState.THINKING,
+                            JarvisState.EXECUTING,
+                            JarvisState.ERROR,
+                        ):
+                            self._handle_busy_state(current_state)
+                            continue
+
+                        if current_state == JarvisState.LISTENING:
+                            if context.is_screen_locked:
+                                logger.info(
+                                    "Lock screen engaged during listening. Aborting listening."
+                                )
+                                self.command_frames = []
+                                self.silence_start = None
+                                state_manager.set_state(JarvisState.SUSPENDED)
+                                continue
+
+                            # PTT Check: if we are in PTT hold mode and key is released, stop
+                            action_obj = self.activation_manager.evaluate(context)
+                            if (
+                                action_obj.action_type
+                                == ActivationActionType.TRIGGER_PTT_STOP
+                            ):
+                                self._stop_listening_and_process(now)
+                                continue
+
+                            if self._is_tts_busy():
+                                self.ui.update(status="Ignoring Audio (Self-Feedback)")
+                                continue
+
+                            self._handle_listening(pcm, rms, now)
+                            continue
+
+                        if current_state == JarvisState.CALIBRATING:
+                            self._handle_calibration(pcm, rms, context)
+                            continue
+
+                        if current_state == JarvisState.IDLE:
+                            self._handle_idle(pcm, rms, context)
 
         except Exception as e:
             logger.error(f"Controller loop error: {e}", exc_info=True)
@@ -306,10 +319,10 @@ class JarvisController:
             in (JarvisState.MUTED, JarvisState.SUSPENDED, JarvisState.SLEEPING)
             and new_state == JarvisState.IDLE
         ):
-            # Proactively reload models when coming back to IDLE state if lazy loading disabled
+            # Proactively reload models asynchronously when coming back to IDLE if lazy loading disabled
             stt_conf = self.config.get("stt", {})
             if not stt_conf.get("lazy_load", True):
-                stt_engine.load()
+                self._preload_stt_async()
 
         # 2. State-specific Logic
         if new_state == JarvisState.CONFIRMING_DRY_RUN:

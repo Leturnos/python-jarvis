@@ -102,22 +102,74 @@ def test_evaluate_lock_screen_resumes_after_unlock(
     assert action.source == "LOCK_SCREEN"
 
 
+@patch("ctypes.windll.user32.SwitchDesktop")
 @patch("ctypes.windll.user32.OpenInputDesktop")
 @patch("ctypes.windll.user32.CloseDesktop")
-@patch("ctypes.windll.user32.SwitchDesktop")
-def test_is_screen_locked_detection(
-    mock_switch: MagicMock, mock_close: MagicMock, mock_open: MagicMock
+@patch("ctypes.windll.user32.GetUserObjectInformationW")
+def test_is_screen_locked_uses_readonly_desktop_query(
+    mock_get_info: MagicMock,
+    mock_close: MagicMock,
+    mock_open: MagicMock,
+    mock_switch: MagicMock,
 ) -> None:
     # 1. OpenInputDesktop fails (desk == 0) -> locked (secure desktop)
     mock_open.return_value = 0
     assert is_screen_locked() is True
+    mock_open.assert_called_with(0, False, 0x0001)
+    mock_switch.assert_not_called()
 
-    # 2. OpenInputDesktop succeeds, but SwitchDesktop fails -> locked
+    # 2. OpenInputDesktop succeeds, desktop name is "Winlogon" -> locked
     mock_open.return_value = 1234
-    mock_switch.return_value = 0
+
+    def _fill_winlogon(
+        _desk: Any, _idx: int, buf: Any, _size: int, _needed: Any
+    ) -> bool:
+        buf.value = "Winlogon"
+        return True
+
+    mock_get_info.side_effect = _fill_winlogon
     assert is_screen_locked() is True
     mock_close.assert_called_with(1234)
+    mock_switch.assert_not_called()
 
-    # 3. OpenInputDesktop succeeds and SwitchDesktop succeeds -> unlocked
-    mock_switch.return_value = 1
+    # 3. OpenInputDesktop succeeds, desktop name is "Default" -> unlocked
+    def _fill_default(
+        _desk: Any, _idx: int, buf: Any, _size: int, _needed: Any
+    ) -> bool:
+        buf.value = "Default"
+        return True
+
+    mock_get_info.side_effect = _fill_default
     assert is_screen_locked() is False
+    mock_switch.assert_not_called()
+
+
+def test_activation_manager_throttles_win32_env_polling(
+    base_config: dict[str, Any], monkeypatch: Any
+) -> None:
+    am = ActivationManager(base_config)
+    clock = iter([10.0, 10.1, 10.6, 10.0, 10.1, 10.6])
+    monkeypatch.setattr("core.activation.time.monotonic", lambda: next(clock))
+
+    lock_calls: list[int] = []
+    fs_calls: list[int] = []
+    monkeypatch.setattr(
+        "core.activation.is_screen_locked",
+        lambda: lock_calls.append(1) or False,
+    )
+    monkeypatch.setattr(
+        "core.activation.is_foreground_fullscreen",
+        lambda: fs_calls.append(1) or True,
+    )
+
+    assert am.is_screen_locked() is False
+    assert am.is_screen_locked() is False  # within 0.5s -> cached
+    assert len(lock_calls) == 1
+    assert am.is_screen_locked() is False  # after 0.6s -> refreshed
+    assert len(lock_calls) == 2
+
+    assert am.is_fullscreen() is True
+    assert am.is_fullscreen() is True  # within 0.5s -> cached
+    assert len(fs_calls) == 1
+    assert am.is_fullscreen() is True  # after 0.6s -> refreshed
+    assert len(fs_calls) == 2

@@ -417,3 +417,45 @@ def test_idle_shows_responding_and_defers_fullscreen_suspend_while_tts_busy(mock
     )
     controller._handle_idle(pcm, 1.0, ctx_locked)
     assert state_manager.get_state() == JarvisState.SUSPENDED
+
+
+def test_resume_from_suspended_preloads_stt_async_when_not_lazy(mock_deps):
+    def cfg_get(key, default=None):
+        if key == "stt":
+            return {"lazy_load": False}
+        if key == "jarvis":
+            return {"threshold": 0.4, "volume_multiplier": 1.0, "cooldown_seconds": 5}
+        return default
+
+    mock_deps["config"].get.side_effect = cfg_get
+    controller = JarvisController(**mock_deps)
+
+    with (
+        patch.object(controller, "_preload_stt_async") as mock_async_preload,
+        patch("core.controller.stt_engine.load") as mock_sync_load,
+    ):
+        controller._on_state_change(JarvisState.SUSPENDED, JarvisState.IDLE, None)
+        mock_async_preload.assert_called_once()
+        mock_sync_load.assert_not_called()
+
+
+def test_mic_unplug_during_listening_resets_state_to_idle(mock_deps):
+    controller = JarvisController(**mock_deps)
+    state_manager.set_state(JarvisState.LISTENING)
+    controller.command_frames = [b"partial_audio"]
+    controller.audio_manager.stream = None
+
+    attempts = 0
+
+    def missing_frame():
+        nonlocal attempts
+        attempts += 1
+        if state_manager.get_state() == JarvisState.IDLE or attempts >= 3:
+            mock_deps["stop_event"].set()
+        return None, 0.0
+
+    controller.audio_manager.read_frame = MagicMock(side_effect=missing_frame)
+    controller.start()
+
+    assert state_manager.get_state() == JarvisState.IDLE
+    assert controller.command_frames == []

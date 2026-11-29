@@ -30,6 +30,39 @@ class TestJarvisUIAdapter:
         assert state["mode"] == "ptt"
         assert state["volume"] > 0
 
+    def test_update_skips_unchanged_values(self) -> None:
+        adapter = JarvisUIAdapter("Jarvis")
+        emitted = []
+        adapter.visual_state_updated.connect(lambda s: emitted.append(s))
+
+        adapter.update(status="Pronto")
+        adapter.update(status="Pronto")
+        adapter.update(score=0.0)
+        assert len(emitted) == 1
+
+    def test_batch_coalesces_multiple_updates_into_single_emission(self) -> None:
+        adapter = JarvisUIAdapter("Jarvis")
+        emitted = []
+        adapter.visual_state_updated.connect(lambda s: emitted.append(s))
+
+        audio_samples = np.array([500, -500, 1000], dtype=np.int16)
+        with adapter.batch():
+            adapter.update(volume=audio_samples)
+            adapter.update(status="Pronto")
+            adapter.update(score=0.55)
+            assert len(emitted) == 0
+
+        assert len(emitted) == 1
+        assert emitted[0]["status"] == "Pronto"
+        assert emitted[0]["score"] == 0.55
+        assert emitted[0]["volume"] > 0
+
+        # A no-op batch must emit nothing
+        with adapter.batch():
+            adapter.update(status="Pronto")
+            adapter.update(score=0.55)
+        assert len(emitted) == 1
+
     def test_set_mode(self) -> None:
         adapter = JarvisUIAdapter("Jarvis")
         emitted = []

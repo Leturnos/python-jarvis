@@ -4,11 +4,13 @@ from typing import Any
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
+    QHideEvent,
     QIcon,
     QPainter,
     QPaintEvent,
     QPen,
     QRadialGradient,
+    QShowEvent,
 )
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, ProgressBar, SimpleCardWidget, TitleLabel
@@ -90,7 +92,16 @@ class PulsingMicOrb(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(45)
         self._timer.timeout.connect(self._tick)
-        self._timer.start()
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def hideEvent(self, event: QHideEvent) -> None:  # noqa: N802
+        super().hideEvent(event)
+        if self._timer.isActive():
+            self._timer.stop()
 
     def set_state(self, state: JarvisState) -> None:
         if self._state != state:
@@ -307,6 +318,9 @@ class StatusCardWidget(SimpleCardWidget):
         self.layout.addLayout(btn_row)
         self.layout.addStretch(1)
 
+        self._last_button_style_key: tuple[str, bool] | None = None
+        self._last_state_color_key: str | None = None
+
         current_mode = config.get("voice_activation", {}).get("mode", "hybrid")
         self._refresh_mode_buttons(current_mode, state_manager.get_state())
 
@@ -335,6 +349,10 @@ class StatusCardWidget(SimpleCardWidget):
         self, active_mode: str, current_state: JarvisState
     ) -> None:
         is_muted = current_state == JarvisState.MUTED
+        style_key = (active_mode, is_muted)
+        if style_key == self._last_button_style_key:
+            return
+        self._last_button_style_key = style_key
 
         base_style = """
             QPushButton {
@@ -403,7 +421,13 @@ class StatusCardWidget(SimpleCardWidget):
         self._refresh_mode_buttons(activation_mode, state)
 
         # State Colors handling
-        state_text = STATE_DISPLAY_NAMES_PT.get(state, state.name)
+        mic_unavailable = status == "Microfone indisponível"
+        if mic_unavailable:
+            state_text = "Microfone indisponível"
+            color_key = "MIC_UNAVAILABLE"
+        else:
+            state_text = STATE_DISPLAY_NAMES_PT.get(state, state.name)
+            color_key = state.name
         self.state_label.setText(f"Estado: {state_text}")
 
         state_colors = {
@@ -414,8 +438,11 @@ class StatusCardWidget(SimpleCardWidget):
             "EXECUTING": "#2ecc71",
             "MUTED": "#888888",
             "ERROR": "#ff5555",
+            "MIC_UNAVAILABLE": "#f39c12",
         }
-        color = state_colors.get(state.name, "white")
-        self.state_label.setStyleSheet(
-            f"font-size: 19px; font-weight: 700; color: {color};"
-        )
+        if color_key != self._last_state_color_key:
+            self._last_state_color_key = color_key
+            color = state_colors.get(color_key, "white")
+            self.state_label.setStyleSheet(
+                f"font-size: 19px; font-weight: 700; color: {color};"
+            )

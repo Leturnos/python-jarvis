@@ -1,7 +1,7 @@
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QCloseEvent, QIcon
+from PySide6.QtGui import QCloseEvent, QCursor, QGuiApplication, QIcon, QShowEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import SegmentedWidget
 
 from core.shared.utils import get_resources_dir
+from core.ui.screen_position import calculate_screen_position
 from core.ui.tabs.history_tab import HistoryTab
 from core.ui.tabs.plugins_tab import PluginsTab
 from core.ui.tabs.settings_tab import SettingsTab
@@ -95,8 +96,21 @@ class MainWindow(QMainWindow):
 
         shell_layout.addWidget(body_widget, 1)
 
+        self._latest_snapshot: dict[str, Any] | None = None
         self.pivot.setCurrentItem("status")
         ui_adapter.visual_state_updated.connect(self._on_state_updated)
+        self.center_on_screen()
+
+    def center_on_screen(self) -> None:
+        """Centers the main panel on the active cursor screen (or primary screen)."""
+        screen = (
+            QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        )
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        target = calculate_screen_position(geo, self.width(), self.height(), "center")
+        self.move(target)
 
     def _add_tab(self, widget: QWidget, route_key: str, title: str) -> None:
         self.stacked_widget.addWidget(widget)
@@ -107,7 +121,14 @@ class MainWindow(QMainWindow):
         )
 
     def _on_state_updated(self, snapshot: dict[str, Any]) -> None:
-        self.status_tab.update_from_snapshot(snapshot)
+        self._latest_snapshot = snapshot
+        if self.isVisible():
+            self.status_tab.update_from_snapshot(snapshot)
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._latest_snapshot is not None:
+            self.status_tab.update_from_snapshot(self._latest_snapshot)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         event.ignore()

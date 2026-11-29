@@ -112,3 +112,102 @@ def test_status_card_ptt_mode_selection_and_persistence_across_snapshots():
         }
     )
     assert "Aperte para Falar" in card.mode_label.text()
+
+
+def test_status_card_skips_redundant_stylesheet_updates():
+    from PySide6.QtWidgets import QApplication
+
+    from core.ui.widgets.status_card import StatusCardWidget
+
+    _ = QApplication.instance() or QApplication([])
+    card = StatusCardWidget(wakeword_name="hey_jarvis")
+    snap = {
+        "status": "Pronto",
+        "score": 0.0,
+        "volume": 10,
+        "mode": "hybrid",
+        "state": JarvisState.IDLE,
+    }
+    card.update_from_snapshot(snap)
+
+    with (
+        patch.object(card.state_label, "setStyleSheet") as mock_state_css,
+        patch.object(card.hybrid_btn, "setStyleSheet") as mock_btn_css,
+    ):
+        card.update_from_snapshot(snap)
+        mock_state_css.assert_not_called()
+        mock_btn_css.assert_not_called()
+
+
+def test_pulsing_mic_orb_pauses_timer_when_hidden():
+    from PySide6.QtWidgets import QApplication
+
+    from core.ui.widgets.status_card import PulsingMicOrb
+
+    _ = QApplication.instance() or QApplication([])
+    orb = PulsingMicOrb()
+    assert not orb._timer.isActive()
+    orb.show()
+    assert orb._timer.isActive()
+    orb.hide()
+    assert not orb._timer.isActive()
+
+
+def test_main_window_defers_status_updates_while_hidden():
+    from PySide6.QtWidgets import QApplication
+
+    from core.ui.main_window import MainWindow
+
+    _ = QApplication.instance() or QApplication([])
+    ui_adapter = MagicMock()
+    ui_adapter.wakeword_name = "hey_jarvis"
+    ui_adapter.visual_state_updated.connect = MagicMock()
+
+    window = MainWindow(ui_adapter)
+    window.hide()
+    snap = {
+        "status": "Pronto",
+        "score": 0.42,
+        "volume": 35,
+        "mode": "hybrid",
+        "state": JarvisState.IDLE,
+    }
+
+    with patch.object(window.status_tab, "update_from_snapshot") as mock_update:
+        window._on_state_updated(snap)
+        mock_update.assert_not_called()
+
+        window.show()
+        mock_update.assert_called_once_with(snap)
+        window.hide()
+
+
+def test_status_card_displays_microphone_unavailable_visibly():
+    from PySide6.QtWidgets import QApplication
+
+    from core.ui.widgets.status_card import StatusCardWidget
+
+    _ = QApplication.instance() or QApplication([])
+    card = StatusCardWidget(wakeword_name="hey_jarvis")
+
+    card.update_from_snapshot(
+        {
+            "status": "Microfone indisponível",
+            "score": 0.0,
+            "volume": 0,
+            "mode": "hybrid",
+            "state": JarvisState.IDLE,
+        }
+    )
+    assert card.state_label.text() == "Estado: Microfone indisponível"
+
+    card.update_from_snapshot(
+        {
+            "status": "Pronto",
+            "score": 0.0,
+            "volume": 0,
+            "mode": "hybrid",
+            "state": JarvisState.IDLE,
+        }
+    )
+    assert card.state_label.text() == "Estado: Pronto para Ouvir"

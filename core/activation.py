@@ -1,5 +1,6 @@
 import ctypes
 import logging
+import time
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Any
@@ -15,22 +16,44 @@ from core.runtime.state import JarvisState
 
 logger = logging.getLogger(__name__)
 
+_DESKTOP_READOBJECTS = 0x0001
+_UOI_NAME = 2
+_LAST_FG_PROC_CACHE: tuple[int, int, str] | None = None
+
 
 def is_screen_locked() -> bool:
-    """Detects if the Windows desktop is currently locked (Win+L / Lock Screen / Winlogon)."""
+    """Detects if the Windows desktop is currently locked (Win+L / Lock Screen / Winlogon)
+    using a read-only desktop query without invoking SwitchDesktop.
+    """
     try:
         user32 = ctypes.windll.user32
         user32.OpenInputDesktop.restype = ctypes.c_void_p
-        user32.SwitchDesktop.argtypes = [ctypes.c_void_p]
         user32.CloseDesktop.argtypes = [ctypes.c_void_p]
+        user32.GetUserObjectInformationW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        user32.GetUserObjectInformationW.restype = ctypes.c_bool
 
-        desk = user32.OpenInputDesktop(
-            0, False, 0x0100
-        )  # DESKTOP_SWITCHDESKTOP = 0x0100
+        desk = user32.OpenInputDesktop(0, False, _DESKTOP_READOBJECTS)
         if not desk:
             return True
         try:
-            return not bool(user32.SwitchDesktop(desk))
+            buf = ctypes.create_unicode_buffer(256)
+            needed = ctypes.c_uint(0)
+            ok = user32.GetUserObjectInformationW(
+                ctypes.c_void_p(desk),
+                _UOI_NAME,
+                buf,
+                ctypes.sizeof(buf),
+                ctypes.byref(needed),
+            )
+            if not ok:
+                return True
+            return buf.value.strip().lower() != "default"
         finally:
             user32.CloseDesktop(desk)
     except Exception as e:
@@ -77,10 +100,19 @@ def is_foreground_fullscreen() -> bool:
             return False
 
         # Exclude known non-game background/wallpaper/IDE/shell processes
+        global _LAST_FG_PROC_CACHE
         try:
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
             if isinstance(pid, int) and pid > 0:
-                proc_name = psutil.Process(pid).name().lower().removesuffix(".exe")
+                if (
+                    _LAST_FG_PROC_CACHE is not None
+                    and _LAST_FG_PROC_CACHE[0] == hwnd
+                    and _LAST_FG_PROC_CACHE[1] == pid
+                ):
+                    proc_name = _LAST_FG_PROC_CACHE[2]
+                else:
+                    proc_name = psutil.Process(pid).name().lower().removesuffix(".exe")
+                    _LAST_FG_PROC_CACHE = (hwnd, pid, proc_name)
                 non_game_procs = (
                     "explorer",
                     "lively",
@@ -166,6 +198,13 @@ class ActivationManager:
         self.is_ptt_active = False
         self._last_suspend_source = "FULLSCREEN_APP"
 
+        # Throttled Win32 environment polling state
+        self.env_poll_interval_seconds: float = 0.5
+        self._last_lock_check: float = float("-inf")
+        self._cached_screen_locked: bool = False
+        self._last_fullscreen_check: float = float("-inf")
+        self._cached_fullscreen: bool = False
+
         # Metrics
         self.metrics = {
             "activation_wake_word": 0,
@@ -233,8 +272,12 @@ class ActivationManager:
         return bool(mem_opt.get("unload_wakeword_on_suspend", True))
 
     def is_screen_locked(self) -> bool:
-        """Detects if the workstation desktop is currently locked."""
-        return is_screen_locked()
+        """Detects if the workstation desktop is currently locked (throttled)."""
+        now = time.monotonic()
+        if now - self._last_lock_check >= self.env_poll_interval_seconds:
+            self._cached_screen_locked = is_screen_locked()
+            self._last_lock_check = now
+        return self._cached_screen_locked
 
     def evaluate(self, context: ActivationContext) -> ActivationAction:
         """Evaluates the current environment context and decides on an activation action."""
@@ -331,8 +374,12 @@ class ActivationManager:
         logger.info(f"Metric Update: {name}={self.metrics[name]}")
 
     def is_fullscreen(self) -> bool:
-        """Detects if the foreground window is in true borderless/fullscreen mode (skipping standard maximized windows)."""
-        return is_foreground_fullscreen()
+        """Detects if the foreground window is in true borderless/fullscreen mode (throttled)."""
+        now = time.monotonic()
+        if now - self._last_fullscreen_check >= self.env_poll_interval_seconds:
+            self._cached_fullscreen = is_foreground_fullscreen()
+            self._last_fullscreen_check = now
+        return self._cached_fullscreen
 
     def is_hotkey_pressed(self) -> bool:
         """Checks if the configured PTT hotkey is currently pressed."""
