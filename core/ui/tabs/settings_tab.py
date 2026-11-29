@@ -2127,8 +2127,8 @@ class SettingsTab(QWidget):
                         self.update_progress.emit(downloaded, total)
 
                 assert self._latest_release is not None
-                zip_path = self.update_mgr.download_asset(
-                    self._latest_release.download_url,
+                zip_path = self.update_mgr.download_and_verify(
+                    self._latest_release,
                     progress_callback=_prog,
                 )
                 self.update_extracting.emit()

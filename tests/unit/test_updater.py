@@ -1,3 +1,4 @@
+import hashlib
 import json
 import zipfile
 from unittest.mock import MagicMock, patch
@@ -5,7 +6,13 @@ from urllib.error import URLError
 
 import pytest
 
-from core.infra.updater import UpdateManager, normalize_repo, parse_version
+from core.infra.updater import (
+    ReleaseInfo,
+    UpdateManager,
+    is_allowed_update_url,
+    normalize_repo,
+    parse_version,
+)
 from core.shared.errors import SecurityError
 
 
@@ -114,6 +121,7 @@ def test_download_update(tmp_path):
     fake_data = b"ZIP_ARCHIVE_MOCK_DATA" * 100
     mock_response = MagicMock()
     mock_response.headers = {"Content-Length": str(len(fake_data))}
+    mock_response.geturl.return_value = "https://objects.githubusercontent.com/mock.zip"
     # Simulate chunks
     mock_response.read.side_effect = [fake_data[:100], fake_data[100:], b""]
     mock_response.__enter__.return_value = mock_response
@@ -125,7 +133,8 @@ def test_download_update(tmp_path):
 
     with patch("urllib.request.urlopen", return_value=mock_response):
         dest_zip = updater.download_asset(
-            "https://example.com/mock.zip", progress_callback=on_progress
+            "https://github.com/Leturnos/python-jarvis/releases/download/v0.3.0/mock.zip",
+            progress_callback=on_progress,
         )
 
     assert dest_zip.exists()
@@ -253,3 +262,180 @@ def test_apply_update_and_restart_defaults_to_os_exit(tmp_path):
 
         mock_popen.assert_called_once()
         mock_exit.assert_called_once_with(0)
+
+
+def test_is_allowed_update_url():
+    assert is_allowed_update_url(
+        "https://github.com/Leturnos/python-jarvis/releases/download/v1.0.0/Jarvis-windows-x64.zip"
+    )
+    assert is_allowed_update_url("https://objects.githubusercontent.com/x")
+    assert is_allowed_update_url("https://release-assets.githubusercontent.com/x")
+    assert not is_allowed_update_url("http://github.com/x")
+    assert not is_allowed_update_url("https://github.com.evil.io/x")
+
+
+def test_check_for_updates_extracts_checksum_url_and_prefers_windows_zip():
+    updater = UpdateManager(current_version="0.9.0", repo="Leturnos/python-jarvis")
+    mock_response = MagicMock()
+    mock_payload = {
+        "tag_name": "v1.0.0",
+        "name": "Jarvis 1.0.0",
+        "body": "Release",
+        "html_url": "https://github.com/Leturnos/python-jarvis/releases/tag/v1.0.0",
+        "assets": [
+            {
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": "https://github.com/Leturnos/python-jarvis/releases/download/v1.0.0/SHA256SUMS.txt",
+                "size": 128,
+            },
+            {
+                "name": "source-extra.zip",
+                "browser_download_url": "https://github.com/Leturnos/python-jarvis/releases/download/v1.0.0/source-extra.zip",
+                "size": 1024,
+            },
+            {
+                "name": "Jarvis-windows-x64.zip",
+                "browser_download_url": "https://github.com/Leturnos/python-jarvis/releases/download/v1.0.0/Jarvis-windows-x64.zip",
+                "size": 5000,
+            },
+        ],
+    }
+    mock_response.read.return_value = json.dumps(mock_payload).encode("utf-8")
+    mock_response.__enter__.return_value = mock_response
+
+    with patch("urllib.request.urlopen", return_value=mock_response):
+        info = updater.check_for_updates()
+
+    assert info is not None
+    assert info.asset_name == "Jarvis-windows-x64.zip"
+    assert (
+        info.checksum_url
+        == "https://github.com/Leturnos/python-jarvis/releases/download/v1.0.0/SHA256SUMS.txt"
+    )
+
+
+def test_download_rejects_redirect_to_untrusted_host(tmp_path):
+    resp = MagicMock()
+    resp.geturl.return_value = "https://evil.example/payload.zip"
+    resp.__enter__.return_value = resp
+    with (
+        patch("urllib.request.urlopen", return_value=resp),
+        pytest.raises(SecurityError),
+    ):
+        UpdateManager(current_version="1.0.0", temp_dir=tmp_path).download_asset(
+            "https://github.com/Leturnos/python-jarvis/releases/download/v1.0.0/a.zip"
+        )
+
+
+def test_fetch_expected_sha256_parses_sha256sum_format(tmp_path):
+    digest = "a" * 64
+    resp = MagicMock()
+    resp.geturl.return_value = "https://objects.githubusercontent.com/SHA256SUMS.txt"
+    resp.read.return_value = f"{digest}  Jarvis-windows-x64.zip\n".encode()
+    resp.__enter__.return_value = resp
+
+    updater = UpdateManager(current_version="1.0.0", temp_dir=tmp_path)
+    with patch("urllib.request.urlopen", return_value=resp):
+        assert (
+            updater.fetch_expected_sha256(
+                "https://github.com/Leturnos/python-jarvis/releases/download/v1.0.0/SHA256SUMS.txt",
+                "Jarvis-windows-x64.zip",
+            )
+            == digest
+        )
+
+
+def test_download_and_verify_requires_checksum_asset(tmp_path):
+    updater = UpdateManager(current_version="1.0.0", temp_dir=tmp_path)
+    release = ReleaseInfo(
+        version="v1.0.0",
+        title="v1.0.0",
+        body="",
+        html_url="",
+        download_url="https://github.com/Leturnos/python-jarvis/releases/download/v1.0.0/Jarvis-windows-x64.zip",
+        asset_name="Jarvis-windows-x64.zip",
+        asset_size=10,
+        has_update=True,
+        checksum_url="",
+    )
+    with pytest.raises(SecurityError):
+        updater.download_and_verify(release)
+
+
+def test_download_and_verify_rejects_checksum_mismatch(tmp_path):
+    updater = UpdateManager(current_version="1.0.0", temp_dir=tmp_path)
+    payload = b"corrupted-zip-bytes"
+
+    checksum_resp = MagicMock()
+    checksum_resp.geturl.return_value = (
+        "https://objects.githubusercontent.com/SHA256SUMS.txt"
+    )
+    checksum_resp.read.return_value = f"{'0' * 64}  Jarvis-windows-x64.zip\n".encode()
+    checksum_resp.__enter__.return_value = checksum_resp
+
+    asset_resp = MagicMock()
+    asset_resp.geturl.return_value = (
+        "https://release-assets.githubusercontent.com/Jarvis-windows-x64.zip"
+    )
+    asset_resp.headers = {"Content-Length": str(len(payload))}
+    asset_resp.read.side_effect = [payload, b""]
+    asset_resp.__enter__.return_value = asset_resp
+
+    release = ReleaseInfo(
+        version="v1.0.0",
+        title="v1.0.0",
+        body="",
+        html_url="",
+        download_url="https://github.com/Leturnos/python-jarvis/releases/download/v1.0.0/Jarvis-windows-x64.zip",
+        asset_name="Jarvis-windows-x64.zip",
+        asset_size=len(payload),
+        has_update=True,
+        checksum_url="https://github.com/Leturnos/python-jarvis/releases/download/v1.0.0/SHA256SUMS.txt",
+    )
+
+    with (
+        patch("urllib.request.urlopen", side_effect=[checksum_resp, asset_resp]),
+        pytest.raises(SecurityError, match="integridade"),
+    ):
+        updater.download_and_verify(release)
+
+    assert not (tmp_path / "update_package.zip").exists()
+
+
+def test_download_and_verify_accepts_matching_checksum(tmp_path):
+    updater = UpdateManager(current_version="1.0.0", temp_dir=tmp_path)
+    payload = b"valid-zip-bytes"
+    expected = hashlib.sha256(payload).hexdigest()
+
+    checksum_resp = MagicMock()
+    checksum_resp.geturl.return_value = (
+        "https://objects.githubusercontent.com/SHA256SUMS.txt"
+    )
+    checksum_resp.read.return_value = f"{expected}  Jarvis-windows-x64.zip\n".encode()
+    checksum_resp.__enter__.return_value = checksum_resp
+
+    asset_resp = MagicMock()
+    asset_resp.geturl.return_value = (
+        "https://objects.githubusercontent.com/Jarvis-windows-x64.zip"
+    )
+    asset_resp.headers = {"Content-Length": str(len(payload))}
+    asset_resp.read.side_effect = [payload, b""]
+    asset_resp.__enter__.return_value = asset_resp
+
+    release = ReleaseInfo(
+        version="v1.0.0",
+        title="v1.0.0",
+        body="",
+        html_url="",
+        download_url="https://github.com/Leturnos/python-jarvis/releases/download/v1.0.0/Jarvis-windows-x64.zip",
+        asset_name="Jarvis-windows-x64.zip",
+        asset_size=len(payload),
+        has_update=True,
+        checksum_url="https://github.com/Leturnos/python-jarvis/releases/download/v1.0.0/SHA256SUMS.txt",
+    )
+
+    with patch("urllib.request.urlopen", side_effect=[checksum_resp, asset_resp]):
+        zip_path = updater.download_and_verify(release)
+
+    assert zip_path.exists()
+    assert zip_path.read_bytes() == payload
