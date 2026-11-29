@@ -99,6 +99,7 @@ class QtAppController(QObject):
         ui_adapter.visual_state_updated.connect(self.voice_overlay.update_from_snapshot)
 
         self._has_shown_tray_message = False
+        self._is_quitting = False
         self.main_window.minimized_to_tray.connect(self._show_minimized_message)
 
         # Load Stylesheet only on MainWindow to avoid breaking Fluent UI styles globally
@@ -143,12 +144,16 @@ class QtAppController(QObject):
         cp_config = config.get("command_palette", {})
         hotkey = cp_config.get("key", "ctrl+shift+p")
         self._cp_hotkey = hotkey
-        try:
-            keyboard.add_hotkey(hotkey, self.command_palette.show)
-        except Exception as e:
-            logger.warning(f"Failed to register keyboard hook for {hotkey}: {e}")
+        self._cp_hook_registered = False
 
-        # Poll physical key state as a resilient fallback when Windows drops WH_KEYBOARD_LL hooks on boot
+        if not self._can_poll_physical_hotkey(hotkey):
+            try:
+                keyboard.add_hotkey(hotkey, self.command_palette.show)
+                self._cp_hook_registered = True
+            except Exception as e:
+                logger.warning(f"Failed to register keyboard hook for {hotkey}: {e}")
+
+        # Poll physical key state via Win32 GetAsyncKeyState without installing WH_KEYBOARD_LL
         self._cp_poll_timer = QTimer(self)
         self._cp_poll_timer.setInterval(60)
         self._cp_poll_timer.timeout.connect(self._poll_command_palette_hotkey)
@@ -164,54 +169,71 @@ class QtAppController(QObject):
             return
 
         old_hotkey = getattr(self, "_cp_hotkey", "")
-        if old_hotkey:
+        if old_hotkey and getattr(self, "_cp_hook_registered", False):
             try:
                 keyboard.remove_hotkey(old_hotkey)
             except Exception:
                 pass
+            self._cp_hook_registered = False
+
         self._cp_hotkey = clean
-        try:
-            if hasattr(self, "command_palette") and self.command_palette:
-                keyboard.add_hotkey(clean, self.command_palette.show)
-        except Exception as e:
-            logger.warning(f"Failed to rebind hotkey hook for {clean}: {e}")
+        if not self._can_poll_physical_hotkey(clean):
+            try:
+                if hasattr(self, "command_palette") and self.command_palette:
+                    keyboard.add_hotkey(clean, self.command_palette.show)
+                    self._cp_hook_registered = True
+            except Exception as e:
+                logger.warning(f"Failed to rebind hotkey hook for {clean}: {e}")
+
+    @staticmethod
+    def _resolve_physical_vks(hotkey_str: str) -> list[int] | None:
+        """Maps a hotkey string to Windows Virtual Key codes, or None if any key is unmapped."""
+        vk_map: dict[str, int] = {
+            "ctrl": win32con.VK_CONTROL,
+            "control": win32con.VK_CONTROL,
+            "lctrl": win32con.VK_LCONTROL,
+            "rctrl": win32con.VK_RCONTROL,
+            "alt": win32con.VK_MENU,
+            "menu": win32con.VK_MENU,
+            "lalt": win32con.VK_LMENU,
+            "ralt": win32con.VK_RMENU,
+            "shift": win32con.VK_SHIFT,
+            "lshift": win32con.VK_LSHIFT,
+            "rshift": win32con.VK_RSHIFT,
+            "win": win32con.VK_LWIN,
+            "windows": win32con.VK_LWIN,
+            "space": win32con.VK_SPACE,
+            "tab": win32con.VK_TAB,
+            "enter": win32con.VK_RETURN,
+            "esc": win32con.VK_ESCAPE,
+            "escape": win32con.VK_ESCAPE,
+            **{f"f{n}": getattr(win32con, f"VK_F{n}") for n in range(1, 13)},
+        }
+        parts = [p.strip().lower() for p in hotkey_str.split("+") if p.strip()]
+        if not parts:
+            return None
+
+        vks: list[int] = []
+        for part in parts:
+            vk = vk_map.get(part)
+            if vk is None and len(part) == 1 and part.isalnum():
+                vk = ord(part.upper())
+            if vk is None:
+                return None
+            vks.append(vk)
+        return vks
+
+    def _can_poll_physical_hotkey(self, hotkey_str: str) -> bool:
+        """Returns True if every key in hotkey_str can be polled directly via GetAsyncKeyState."""
+        return self._resolve_physical_vks(hotkey_str) is not None
 
     def _is_physical_hotkey_pressed(self, hotkey_str: str) -> bool:
         """Checks if a key combination (e.g., ctrl+shift+p) is physically held down via Win32 API."""
         try:
-            vk_map = {
-                "ctrl": win32con.VK_CONTROL,
-                "control": win32con.VK_CONTROL,
-                "lctrl": win32con.VK_LCONTROL,
-                "rctrl": win32con.VK_RCONTROL,
-                "alt": win32con.VK_MENU,
-                "menu": win32con.VK_MENU,
-                "lalt": win32con.VK_LMENU,
-                "ralt": win32con.VK_RMENU,
-                "shift": win32con.VK_SHIFT,
-                "lshift": win32con.VK_LSHIFT,
-                "rshift": win32con.VK_RSHIFT,
-                "win": win32con.VK_LWIN,
-                "windows": win32con.VK_LWIN,
-                "space": win32con.VK_SPACE,
-                "tab": win32con.VK_TAB,
-                "enter": win32con.VK_RETURN,
-                "esc": win32con.VK_ESCAPE,
-                "escape": win32con.VK_ESCAPE,
-            }
-            parts = [p.strip().lower() for p in hotkey_str.split("+") if p.strip()]
-            if not parts:
+            vks = self._resolve_physical_vks(hotkey_str)
+            if not vks:
                 return False
-
-            for part in parts:
-                vk = vk_map.get(part)
-                if vk is None and len(part) == 1:
-                    vk = ord(part.upper())
-                if vk is None:
-                    return False
-                if not (win32api.GetAsyncKeyState(vk) & 0x8000):
-                    return False
-            return True
+            return all(bool(win32api.GetAsyncKeyState(vk) & 0x8000) for vk in vks)
         except Exception:
             return False
 
@@ -462,11 +484,18 @@ class QtAppController(QObject):
         self._update_menu_states()
 
     def show_window(self) -> None:
-        self.main_window.show()
+        if self.main_window.isMinimized():
+            self.main_window.showNormal()
+            self.main_window.center_on_screen()
+        else:
+            self.main_window.center_on_screen()
+            self.main_window.show()
         self.main_window.raise_()
         self.main_window.activateWindow()
 
     def _show_minimized_message(self) -> None:
+        if getattr(self, "_is_quitting", False):
+            return
         if hasattr(self, "tray_icon") and not self._has_shown_tray_message:
             JarvisNotifier().notify(
                 "Jarvis",
@@ -478,12 +507,13 @@ class QtAppController(QObject):
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
-            if self.main_window.isVisible():
+            if self.main_window.isVisible() and not self.main_window.isMinimized():
                 self.main_window.hide()
             else:
                 self.show_window()
 
     def quit_app(self) -> None:
+        self._is_quitting = True
         logger.info("Quitting Jarvis application from tray menu...")
         try:
             if hasattr(self, "tray_icon") and self.tray_icon:

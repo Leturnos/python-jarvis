@@ -87,7 +87,7 @@ def test_switch_provider_missing_key_notification_in_portuguese():
     )
 
 
-def test_start_command_palette_uses_configured_hotkey():
+def test_start_command_palette_skips_keyboard_hook_for_pollable_hotkey():
     app = QApplication.instance() or QApplication([])
     controller = QtAppController(app, MagicMock(), MagicMock())
     with patch("keyboard.add_hotkey") as mock_add_hotkey:
@@ -96,8 +96,21 @@ def test_start_command_palette_uses_configured_hotkey():
             {"command_palette": {"key": "ctrl+shift+space"}},
         ):
             controller.start_command_palette(MagicMock())
+            mock_add_hotkey.assert_not_called()
+            assert controller._cp_hotkey == "ctrl+shift+space"
+
+
+def test_start_command_palette_uses_keyboard_hook_fallback_for_unmapped_key():
+    app = QApplication.instance() or QApplication([])
+    controller = QtAppController(app, MagicMock(), MagicMock())
+    with patch("keyboard.add_hotkey") as mock_add_hotkey:
+        with patch(
+            "core.ui.app_controller.config",
+            {"command_palette": {"key": "ctrl+shift+print screen"}},
+        ):
+            controller.start_command_palette(MagicMock())
             mock_add_hotkey.assert_called_once_with(
-                "ctrl+shift+space", controller.command_palette.show
+                "ctrl+shift+print screen", controller.command_palette.show
             )
 
 
@@ -322,3 +335,40 @@ def test_minimized_to_tray_message_routes_through_jarvis_notifier():
             duration=3,
             level="info",
         )
+
+
+def test_quit_app_does_not_trigger_minimized_to_tray_notification():
+    app = QApplication.instance() or QApplication([])
+    with patch.object(QtAppController, "_start_boot_update_check"):
+        controller = QtAppController(app, MagicMock(), MagicMock())
+        with (
+            patch("os._exit"),
+            patch("core.ui.app_controller.JarvisNotifier") as mock_notifier_cls,
+        ):
+            controller.quit_app()
+            mock_notifier_cls.return_value.notify.assert_not_called()
+
+
+def test_show_window_centers_main_window_on_screen():
+    from PySide6.QtCore import QRect
+
+    app = QApplication.instance() or QApplication([])
+    with patch.object(QtAppController, "_start_boot_update_check"):
+        controller = QtAppController(app, MagicMock(), MagicMock())
+        fake_screen = MagicMock()
+        fake_screen.availableGeometry.return_value = QRect(0, 0, 1920, 1040)
+
+        with patch(
+            "core.ui.main_window.QGuiApplication.screenAt", return_value=fake_screen
+        ):
+            controller.main_window.move(10, 10)
+            controller.show_window()
+            assert (
+                controller.main_window.x()
+                == (1920 - controller.main_window.width()) // 2
+            )
+            assert (
+                controller.main_window.y()
+                == (1040 - controller.main_window.height()) // 2
+            )
+            controller.main_window.hide()

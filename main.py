@@ -7,18 +7,19 @@ import time
 from typing import Any
 
 import qdarktheme
+import win32api
 import win32con
 import win32gui
 from dotenv import dotenv_values
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 from win32api import GetLastError
 from win32event import CreateMutex
 from winerror import ERROR_ALREADY_EXISTS
 
 from core.audio.audio_cues import AudioCueManager
 from core.audio.audio_engine import (
-    get_audio_stream,
     load_wakeword_model,
+    try_open_audio_stream,
 )
 from core.audio.tts_engine import TTSEngine
 from core.controller import JarvisController
@@ -56,6 +57,52 @@ def qt_exception_hook(exctype: Any, value: Any, tb: Any) -> None:
 
 
 sys.excepthook = qt_exception_hook
+
+
+def bring_existing_window_to_center(hwnd: int) -> None:
+    """Restores, centers on the active monitor work area, and focuses an existing Jarvis window."""
+    try:
+        # Restore iconic (minimized) windows before reading rect so width/height reflect normal size
+        show_cmd = win32con.SW_RESTORE if win32gui.IsIconic(hwnd) else win32con.SW_SHOW
+        win32gui.ShowWindow(hwnd, show_cmd)
+
+        rect = win32gui.GetWindowRect(hwnd)
+        width = max(1, rect[2] - rect[0])
+        height = max(1, rect[3] - rect[1])
+
+        try:
+            cursor_pos = win32api.GetCursorPos()
+            monitor = win32api.MonitorFromPoint(
+                cursor_pos, win32con.MONITOR_DEFAULTTONEAREST
+            )
+            work_left, work_top, work_right, work_bottom = win32api.GetMonitorInfo(
+                monitor
+            )["Work"]
+        except Exception:
+            work_left, work_top = 0, 0
+            work_right = win32api.GetSystemMetrics(win32con.SM_CXSCREEN)
+            work_bottom = win32api.GetSystemMetrics(win32con.SM_CYSCREEN)
+
+        x = work_left + ((work_right - work_left) - width) // 2
+        y = work_top + ((work_bottom - work_top) - height) // 2
+
+        win32gui.SetWindowPos(
+            hwnd,
+            win32con.HWND_TOP,
+            x,
+            y,
+            0,
+            0,
+            win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW,
+        )
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception as e:
+        logger.debug(f"Could not center existing Jarvis window ({hwnd}): {e}")
+        try:
+            win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
 
 
 def main() -> None:
@@ -118,8 +165,7 @@ def main() -> None:
                 None, app_title
             )
             if hwnd:
-                win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
-                win32gui.SetForegroundWindow(hwnd)
+                bring_existing_window_to_center(hwnd)
 
             logger.info("Jarvis is already running. Bringing it to foreground.")
             time.sleep(1)
@@ -155,7 +201,7 @@ def main() -> None:
     plan_builder = PlanBuilder(config)
     audio_cue_manager = AudioCueManager(config)
 
-    pa, stream = get_audio_stream(config)
+    pa, stream = try_open_audio_stream(config)
     dispatcher = ActionDispatcher(
         config,
         step_executor,
@@ -166,16 +212,22 @@ def main() -> None:
     )
     model, loaded_names = load_wakeword_model(config)
 
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+
     if not model:
         logger.error("Failed to load any wakeword models. Exiting.")
+        QMessageBox.critical(
+            None,
+            "Jarvis",
+            "Nenhum modelo de palavra de ativação encontrado na pasta 'models/'. Reinstale o Jarvis.",
+        )
         sys.exit(1)
 
     ui_adapter = JarvisUIAdapter(loaded_names)
     notifier = JarvisNotifier()
     tray_adapter = JarvisTrayAdapter(notifier=notifier)
 
-    app = QApplication(sys.argv)
-    app.setQuitOnLastWindowClosed(False)
     init_security_dialog_manager()
 
     # Initialize dark theme as early as possible to avoid flash of white or bugged colors
@@ -189,6 +241,12 @@ def main() -> None:
         onboarding=onboarding_mode,
         first_run=first_run,
     )
+
+    if stream is None:
+        notifier.notify(
+            title="Jarvis - Microfone não encontrado",
+            message="Conecte um microfone. A Paleta de Comandos (Ctrl+Shift+P) continua disponível.",
+        )
 
     if first_run or not is_minimized:
         app_controller.show_window()
