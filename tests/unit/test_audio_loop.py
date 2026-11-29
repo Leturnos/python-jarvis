@@ -139,3 +139,55 @@ def test_audio_loop_manager_read_frame_no_volume_multiplier(base_components):
 
     assert pcm is not None
     assert pcm[0] == 10  # multiplier 1.0, value is unchanged
+
+
+def test_read_frame_survives_failed_reset(monkeypatch):
+    stream = MagicMock()
+    stream.read.side_effect = OSError("device lost")
+    monkeypatch.setattr(
+        "core.audio.audio_loop.safe_reset_audio", lambda *a, **k: (None, None)
+    )
+    monkeypatch.setattr("core.audio.audio_loop.time.sleep", lambda _s: None)
+    ui = MagicMock()
+    dispatcher = MagicMock()
+    mgr = AudioLoopManager({}, dispatcher, ui, MagicMock(), stream)
+
+    assert mgr.read_frame() == (None, 0.0)
+    assert mgr.is_available is False
+    assert dispatcher.audio_stream is None
+
+
+def test_read_frame_reconnects_after_interval_when_stream_missing(monkeypatch):
+    new_stream = MagicMock()
+    new_stream.read.return_value = b"\x00\x01" * 1280
+    calls: list[int] = []
+    monkeypatch.setattr(
+        "core.audio.audio_loop.try_open_audio_stream",
+        lambda cfg: calls.append(1) or (MagicMock(), new_stream),
+    )
+    clock = iter([100.0, 101.0, 106.0, 106.0])
+    monkeypatch.setattr("core.audio.audio_loop.time.monotonic", lambda: next(clock))
+    monkeypatch.setattr("core.audio.audio_loop.time.sleep", lambda _s: None)
+    ui = MagicMock()
+    dispatcher = MagicMock()
+    mgr = AudioLoopManager({}, dispatcher, ui, None, None)
+    mgr._last_reconnect_attempt = 100.0
+
+    assert mgr.read_frame() == (None, 0.0)  # 1s elapsed: no attempt
+    assert calls == []
+    ui.update.assert_called_with(status="Microfone indisponível")
+
+    pcm, rms = mgr.read_frame()  # 6s elapsed: attempt + success
+    assert calls == [1]
+    assert mgr.is_available is True
+    assert dispatcher.audio_stream is new_stream
+    assert pcm is not None
+    assert rms > 0.0
+
+
+def test_check_dead_silence_and_cleanup_noop_when_stream_none():
+    mgr = AudioLoopManager({}, MagicMock(), MagicMock(), None, None)
+    model = MagicMock()
+    assert mgr.check_dead_silence(0.0, model) is False
+    assert mgr.check_dead_silence(0.0, model) is False
+    mgr.cleanup()  # Must not raise

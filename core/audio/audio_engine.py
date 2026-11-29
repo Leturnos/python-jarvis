@@ -116,10 +116,34 @@ def get_audio_stream(
                 "Falling back to system default input device."
             )
             stream_kwargs.pop("input_device_index", None)
-            stream = pa.open(**stream_kwargs)
+            try:
+                stream = pa.open(**stream_kwargs)
+            except Exception:
+                try:
+                    terminate_pyaudio(pa)
+                except Exception:
+                    pass
+                raise
         else:
+            try:
+                terminate_pyaudio(pa)
+            except Exception:
+                pass
             raise
     return pa, stream
+
+
+def try_open_audio_stream(
+    config: dict[str, Any] | None = None,
+) -> tuple[pyaudio.PyAudio | None, pyaudio.Stream | None]:
+    """Opens the PyAudio input stream without raising if no microphone is available."""
+    try:
+        return get_audio_stream(config)
+    except Exception as e:
+        logger.warning(
+            f"Unable to open audio input stream ({e}). Continuing without microphone."
+        )
+        return None, None
 
 
 def load_wakeword_model(
@@ -179,7 +203,7 @@ def safe_reset_audio(
     pa: pyaudio.PyAudio | None,
     stream: pyaudio.Stream | None,
     config: dict[str, Any] | None = None,
-) -> tuple[pyaudio.PyAudio, pyaudio.Stream]:
+) -> tuple[pyaudio.PyAudio | None, pyaudio.Stream | None]:
     """Deep cleanup and re-initialization of the PyAudio engine."""
     logger.info("Performing hard reset of the audio engine...")
     try:
@@ -192,11 +216,11 @@ def safe_reset_audio(
         logger.error(f"Error during audio cleanup: {e}")
 
     time.sleep(1.0)  # Grace period for OS to release resources
-    return get_audio_stream(config)
+    return try_open_audio_stream(config)
 
 
 def record_command_audio(
-    stream: pyaudio.Stream,
+    stream: pyaudio.Stream | None,
     max_seconds: int = 10,
     silence_duration: float = 1.5,
     silence_threshold: float = 15.0,
@@ -204,6 +228,9 @@ def record_command_audio(
     volume_multiplier: float = 1.0,
 ) -> bytes:
     """Utility to record audio synchronously. Used by background threads (e.g. Security Dialog)."""
+    if stream is None:
+        logger.warning("Cannot record command audio: microphone stream is unavailable.")
+        return b""
     logger.info("Recording command...")
     frames = []
     start_time = time.time()
