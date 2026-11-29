@@ -24,6 +24,7 @@ from qfluentwidgets import (
 
 from core.infra.logger_config import logger
 from core.plugins.plugin_manager import plugin_manager
+from core.shared.paths import get_user_plugins_dir
 from core.ui.feedback import show_error, show_info, show_success
 
 
@@ -71,6 +72,16 @@ class PluginCard(SimpleCardWidget):
         self.desc_label = BodyLabel(desc_text, self)
         self.desc_label.setWordWrap(True)
         layout.addWidget(self.desc_label)
+
+        self.missing_env_label: CaptionLabel | None = None
+        missing_env = plugin_info.get("missing_env") or []
+        if missing_env:
+            self.missing_env_label = CaptionLabel(
+                f"⚠️ Requer configurar no .env: {', '.join(missing_env)}", self
+            )
+            self.missing_env_label.setWordWrap(True)
+            self.missing_env_label.setStyleSheet("color: #f39c12; font-weight: 600;")
+            layout.addWidget(self.missing_env_label)
 
         # Footer Row: Count of commands & View Commands toggle button
         footer_layout = QHBoxLayout()
@@ -240,8 +251,10 @@ class PluginsTab(QWidget):
         plugin_manager.register_change_listener(self._on_external_change)
 
     def _open_plugins_folder(self) -> None:
-        """Opens the plugins directory in Windows Explorer."""
-        folder_path = Path(plugin_manager.plugins_dir).resolve()
+        """Opens the user plugins directory in Windows Explorer."""
+        folder_path = Path(
+            plugin_manager.user_plugins_dir or get_user_plugins_dir()
+        ).resolve()
         folder_path.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder_path)))
 

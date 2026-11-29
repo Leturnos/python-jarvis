@@ -8,6 +8,8 @@ __pycache__/
 # Project Specific
 data/*
 !data/media/
+custom_plugins/*
+!custom_plugins/.gitkeep
 jarvis.log
 logs/
 Jarvis.lnk

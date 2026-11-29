@@ -1,30 +1,66 @@
 import glob
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import yaml
 
 from core.infra.config import config, update_yaml_plugin_preset
 from core.infra.logger_config import logger
-from core.shared.paths import get_app_root
+from core.shared.paths import get_app_root, get_user_plugins_dir
+
+_UNRESOLVED_ENV_VAR_RE = re.compile(r"\$\{([A-Z0-9_]+)\}")
+
+
+def find_unresolved_env_vars(actions: list[dict[str, Any]]) -> list[str]:
+    """Finds sorted unique unresolved '${VAR}' placeholders across plugin action structures."""
+    found: set[str] = set()
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, str):
+            found.update(_UNRESOLVED_ENV_VAR_RE.findall(node))
+        elif isinstance(node, dict):
+            for val in node.values():
+                _walk(val)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(actions)
+    return sorted(found)
 
 
 class PluginManager:
     """Manages automation plugins and presets, with dynamic enable/disable controls."""
 
-    def __init__(self, plugins_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        plugins_dir: str | Path | None = None,
+        user_plugins_dir: str | Path | None = None,
+    ) -> None:
         if plugins_dir is None:
             self.plugins_dir = str(get_app_root() / "plugins")
         else:
             p = Path(plugins_dir)
             self.plugins_dir = str(p if p.is_absolute() else get_app_root() / p)
 
+        if user_plugins_dir is not None:
+            up = Path(user_plugins_dir)
+            self.user_plugins_dir: str | None = str(
+                up if up.is_absolute() else get_app_root() / up
+            )
+        elif plugins_dir is None:
+            self.user_plugins_dir = str(get_user_plugins_dir())
+        else:
+            self.user_plugins_dir = None
+
         self.intents: dict[
             str, Any
         ] = {}  # Map of intent_name -> { description, risk_level, actions, phrases, plugin_name, plugin_id }
         self.available_plugins: dict[str, dict[str, Any]] = {}
+        self._builtin_plugin_ids: set[str] = set()
         self._change_listeners: list[Callable[[], None]] = []
         self.load_plugins()
 
@@ -40,9 +76,24 @@ class PluginManager:
             except Exception as e:
                 logger.warning(f"Error notifying plugin change listener: {e}")
 
-    def is_plugin_enabled(self, plugin_id: str) -> bool:
-        """Checks whether a plugin is enabled according to configuration."""
+    def is_plugin_enabled(
+        self, plugin_id: str, source: Literal["builtin", "user"] | None = None
+    ) -> bool:
+        """Checks whether a plugin is enabled according to configuration.
+
+        User-only plugins (not overriding a built-in preset ID) default to enabled
+        unless explicitly listed under plugins.disabled_presets.
+        """
         plugins_cfg = config.get("plugins", {})
+        effective_source = source or self.available_plugins.get(plugin_id, {}).get(
+            "source", "builtin"
+        )
+        if effective_source == "user" and plugin_id not in self._builtin_plugin_ids:
+            disabled_presets = plugins_cfg.get("disabled_presets")
+            if isinstance(disabled_presets, list):
+                return plugin_id not in disabled_presets
+            return True
+
         if "enabled_presets" not in plugins_cfg:
             return True
         enabled_presets = plugins_cfg.get("enabled_presets")
@@ -52,15 +103,34 @@ class PluginManager:
 
     def set_plugin_enabled(self, plugin_id: str, enabled: bool) -> None:
         """Enables or disables a plugin preset, persists changes, and reloads active intents."""
-        update_yaml_plugin_preset(plugin_id, enabled)
-
-        # Update running in-memory config as well
         plugins_cfg = config.setdefault("plugins", {})
-        enabled_list = plugins_cfg.setdefault("enabled_presets", [])
-        if enabled and plugin_id not in enabled_list:
-            enabled_list.append(plugin_id)
-        elif not enabled and plugin_id in enabled_list:
-            enabled_list.remove(plugin_id)
+        is_user_only = (
+            self.available_plugins.get(plugin_id, {}).get("source") == "user"
+            and plugin_id not in self._builtin_plugin_ids
+        )
+
+        if is_user_only:
+            update_yaml_plugin_preset(plugin_id, enabled, list_key="disabled_presets")
+            raw_disabled = plugins_cfg.get("disabled_presets")
+            disabled_list: list[str] = (
+                raw_disabled if isinstance(raw_disabled, list) else []
+            )
+            plugins_cfg["disabled_presets"] = disabled_list
+            if not enabled and plugin_id not in disabled_list:
+                disabled_list.append(plugin_id)
+            elif enabled and plugin_id in disabled_list:
+                disabled_list.remove(plugin_id)
+        else:
+            update_yaml_plugin_preset(plugin_id, enabled)
+            raw_enabled = plugins_cfg.get("enabled_presets")
+            enabled_list: list[str] = (
+                raw_enabled if isinstance(raw_enabled, list) else []
+            )
+            plugins_cfg["enabled_presets"] = enabled_list
+            if enabled and plugin_id not in enabled_list:
+                enabled_list.append(plugin_id)
+            elif not enabled and plugin_id in enabled_list:
+                enabled_list.remove(plugin_id)
 
         self.load_plugins()
         self._notify_listeners()
@@ -105,21 +175,51 @@ class PluginManager:
         return resolved
 
     def load_plugins(self) -> None:
-        """Loads all YAML/JSON plugin files from the plugins directory."""
+        """Loads all YAML/JSON plugin files from built-in and user plugin directories."""
         self.intents.clear()
         self.available_plugins.clear()
+        self._builtin_plugin_ids.clear()
 
-        if not os.path.exists(self.plugins_dir):
-            logger.warning(
-                f"Plugins directory '{self.plugins_dir}' not found. Creating it."
-            )
-            os.makedirs(self.plugins_dir, exist_ok=True)
+        self._load_plugins_from_dir(
+            self.plugins_dir, source="builtin", create_if_missing=True
+        )
+
+        if self.user_plugins_dir:
+            try:
+                same_dir = (
+                    Path(self.user_plugins_dir).resolve()
+                    == Path(self.plugins_dir).resolve()
+                )
+            except OSError:
+                same_dir = self.user_plugins_dir == self.plugins_dir
+            if not same_dir:
+                self._load_plugins_from_dir(
+                    self.user_plugins_dir, source="user", create_if_missing=False
+                )
+
+        logger.info(
+            f"PluginManager initialization complete. Loaded {len(self.intents)} intents total from {len(self.available_plugins)} plugins."
+        )
+
+    def _load_plugins_from_dir(
+        self,
+        directory: str,
+        source: Literal["builtin", "user"],
+        create_if_missing: bool = False,
+    ) -> None:
+        """Loads plugin definitions from a single directory, allowing user overrides by plugin ID."""
+        if not os.path.exists(directory):
+            if create_if_missing:
+                logger.warning(
+                    f"Plugins directory '{directory}' not found. Creating it."
+                )
+                os.makedirs(directory, exist_ok=True)
             return
 
-        plugin_files = (
-            glob.glob(os.path.join(self.plugins_dir, "*.yaml"))
-            + glob.glob(os.path.join(self.plugins_dir, "*.yml"))
-            + glob.glob(os.path.join(self.plugins_dir, "*.json"))
+        plugin_files = sorted(
+            glob.glob(os.path.join(directory, "*.yaml"))
+            + glob.glob(os.path.join(directory, "*.yml"))
+            + glob.glob(os.path.join(directory, "*.json"))
         )
 
         for file_path in plugin_files:
@@ -138,11 +238,42 @@ class PluginManager:
                 plugin_category = plugin_data.get("category", "Geral")
                 plugin_version = str(plugin_data.get("version", "1.0.0"))
 
-                is_enabled = self.is_plugin_enabled(plugin_id)
+                if source == "builtin":
+                    self._builtin_plugin_ids.add(plugin_id)
+
+                # Drop intents previously registered by an overridden plugin with the same ID
+                if plugin_id in self.available_plugins:
+                    stale_intents = [
+                        k
+                        for k, v in self.intents.items()
+                        if v.get("plugin_id") == plugin_id
+                    ]
+                    for stale_key in stale_intents:
+                        del self.intents[stale_key]
+                    logger.info(
+                        f"User plugin '{plugin_id}' overriding built-in definition ({file_path})."
+                    )
+
+                is_enabled = self.is_plugin_enabled(plugin_id, source=source)
 
                 raw_shared_actions = plugin_data.get("shared_actions", {})
                 shared_actions = self._expand_vars(raw_shared_actions)
                 commands = self._expand_vars(plugin_data["commands"])
+
+                plugin_missing_env: set[str] = set()
+                prepared_commands: list[
+                    tuple[dict[str, Any], list[dict[str, Any]], list[str]]
+                ] = []
+                if isinstance(commands, list):
+                    for cmd in commands:
+                        if not isinstance(cmd, dict):
+                            continue
+                        resolved_actions = self._resolve_actions(
+                            cmd.get("actions", []), shared_actions, plugin_name
+                        )
+                        unresolved = find_unresolved_env_vars(resolved_actions)
+                        plugin_missing_env.update(unresolved)
+                        prepared_commands.append((cmd, resolved_actions, unresolved))
 
                 # Store metadata regardless of enabled status for UI management
                 self.available_plugins[plugin_id] = {
@@ -152,10 +283,10 @@ class PluginManager:
                     "category": plugin_category,
                     "version": plugin_version,
                     "file_path": file_path,
+                    "source": source,
                     "is_enabled": is_enabled,
-                    "commands_count": len(commands)
-                    if isinstance(commands, list)
-                    else 0,
+                    "missing_env": sorted(plugin_missing_env),
+                    "commands_count": len(prepared_commands),
                     "commands": [
                         {
                             "intent": cmd.get("intent", ""),
@@ -163,11 +294,8 @@ class PluginManager:
                             "phrases": cmd.get("phrases", []),
                             "risk_level": cmd.get("risk_level", "safe"),
                         }
-                        for cmd in commands
-                        if isinstance(cmd, dict)
-                    ]
-                    if isinstance(commands, list)
-                    else [],
+                        for cmd, _, _ in prepared_commands
+                    ],
                 }
 
                 # If disabled by user preference, skip registering intents
@@ -177,20 +305,24 @@ class PluginManager:
                     )
                     continue
 
-                for cmd in commands:
+                registered_count = 0
+                for cmd, resolved_actions, unresolved in prepared_commands:
                     intent = cmd.get("intent")
                     if not intent:
                         logger.warning(f"Command without intent found in {plugin_name}")
+                        continue
+
+                    if unresolved:
+                        logger.warning(
+                            f"Skipping intent '{intent}' in plugin '{plugin_id}': "
+                            f"unresolved environment variables {', '.join(unresolved)}."
+                        )
                         continue
 
                     if intent in self.intents:
                         logger.warning(
                             f"Intent '{intent}' is being overwritten by plugin '{plugin_name}'"
                         )
-
-                    resolved_actions = self._resolve_actions(
-                        cmd.get("actions", []), shared_actions, plugin_name
-                    )
 
                     self.intents[intent] = {
                         "description": cmd.get("description", ""),
@@ -200,17 +332,14 @@ class PluginManager:
                         "plugin_name": plugin_name,
                         "plugin_id": plugin_id,
                     }
+                    registered_count += 1
 
                 logger.info(
-                    f"Loaded plugin '{plugin_name}' ({plugin_id}) with {len(commands)} intents."
+                    f"Loaded {source} plugin '{plugin_name}' ({plugin_id}) with {registered_count} intents."
                 )
 
             except Exception as e:
                 logger.error(f"Failed to load plugin {file_path}: {e}")
-
-        logger.info(
-            f"PluginManager initialization complete. Loaded {len(self.intents)} intents total from {len(self.available_plugins)} plugins."
-        )
 
     def get_intents(self) -> list[dict[str, Any]]:
         """Returns a list of all loaded active intent names, descriptions and phrases."""

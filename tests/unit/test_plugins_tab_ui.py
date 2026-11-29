@@ -64,3 +64,24 @@ def test_main_window_has_plugins_tab(qapp):
     window = MainWindow(mock_adapter)
     assert hasattr(window, "plugins_tab")
     assert window.pivot.items.get("plugins") is not None
+
+
+def test_plugin_card_displays_missing_env_warning(qapp):
+    plugin_info = {
+        "id": "devtools",
+        "name": "DevTools",
+        "description": "Dev tools",
+        "category": "Desenvolvimento",
+        "version": "1.0.0",
+        "is_enabled": True,
+        "commands_count": 2,
+        "commands": [],
+        "missing_env": ["WARP_PATH", "PROJECT_PATH"],
+    }
+    card = PluginCard(plugin_info)
+    assert hasattr(card, "missing_env_label")
+    assert card.missing_env_label is not None
+    assert (
+        card.missing_env_label.text()
+        == "⚠️ Requer configurar no .env: WARP_PATH, PROJECT_PATH"
+    )

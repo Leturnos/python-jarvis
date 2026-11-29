@@ -6,7 +6,7 @@ import pytest
 import yaml
 
 from core.infra.config import update_yaml_plugin_preset
-from core.plugins.plugin_manager import PluginManager
+from core.plugins.plugin_manager import PluginManager, find_unresolved_env_vars
 
 
 @pytest.fixture
@@ -177,4 +177,114 @@ def test_official_presets_loaded_in_project():
     assert "abrir_youtube" in intent_map
     assert "mutar_som" in intent_map
     assert "abrir_steam" in intent_map
-    assert "programar" in intent_map
+    assert "abrir_vscode" in intent_map
+
+
+def test_find_unresolved_env_vars_collects_nested_sorted_unique():
+    actions = [
+        {"type": "system_open", "target": "${WARP_PATH}"},
+        {"type": "type_and_enter", "text": "cd ${PROJECT_PATH} && echo ${WARP_PATH}"},
+        {"type": "wait", "duration": 1},
+    ]
+    assert find_unresolved_env_vars(actions) == ["PROJECT_PATH", "WARP_PATH"]
+
+
+def test_intent_with_unresolved_env_var_is_skipped(tmp_path, monkeypatch):
+    monkeypatch.delenv("WARP_PATH", raising=False)
+    (tmp_path / "p.yaml").write_text(
+        'id: "p"\ncommands:\n'
+        '  - intent: "open_term"\n'
+        "    actions:\n"
+        '      - type: "system_open"\n'
+        '        target: "${WARP_PATH}"\n'
+        '  - intent: "ok"\n'
+        "    actions:\n"
+        '      - type: "wait"\n'
+        "        duration: 1\n",
+        encoding="utf-8",
+    )
+    with patch("core.plugins.plugin_manager.config", {"plugins": {}}):
+        pm = PluginManager(tmp_path)
+    assert "open_term" not in pm.intents and "ok" in pm.intents
+    assert pm.available_plugins["p"]["missing_env"] == ["WARP_PATH"]
+
+
+def test_user_plugin_overrides_builtin_with_same_id(tmp_path):
+    builtin_dir = tmp_path / "builtin"
+    user_dir = tmp_path / "user"
+    builtin_dir.mkdir()
+    user_dir.mkdir()
+
+    (builtin_dir / "devtools.yaml").write_text(
+        'id: "devtools"\nname: "Builtin Dev"\ncommands:\n'
+        '  - intent: "a"\n    actions:\n      - type: "wait"\n        duration: 1\n',
+        encoding="utf-8",
+    )
+    (builtin_dir / "other.yaml").write_text(
+        'id: "other"\nname: "Other"\ncommands:\n'
+        '  - intent: "keep_me"\n    actions:\n      - type: "wait"\n        duration: 1\n',
+        encoding="utf-8",
+    )
+    (user_dir / "devtools.yaml").write_text(
+        'id: "devtools"\nname: "User Dev"\ncommands:\n'
+        '  - intent: "b"\n    actions:\n      - type: "wait"\n        duration: 1\n',
+        encoding="utf-8",
+    )
+
+    with patch("core.plugins.plugin_manager.config", {"plugins": {}}):
+        pm = PluginManager(builtin_dir, user_plugins_dir=user_dir)
+
+    assert "b" in pm.intents
+    assert "a" not in pm.intents
+    assert "keep_me" in pm.intents
+    assert pm.available_plugins["devtools"]["source"] == "user"
+    assert pm.available_plugins["other"]["source"] == "builtin"
+
+
+def test_new_user_plugin_is_enabled_by_default_and_can_be_disabled(tmp_path):
+    builtin_dir = tmp_path / "builtin"
+    user_dir = tmp_path / "user"
+    builtin_dir.mkdir()
+    user_dir.mkdir()
+
+    (builtin_dir / "devtools.yaml").write_text(
+        'id: "devtools"\nname: "Dev"\ncommands:\n'
+        '  - intent: "dev_cmd"\n    actions:\n      - type: "wait"\n        duration: 1\n',
+        encoding="utf-8",
+    )
+    (user_dir / "meu_projeto.yaml").write_text(
+        'id: "meu_projeto"\nname: "Meu Projeto"\ncommands:\n'
+        '  - intent: "abrir_meu_projeto"\n    actions:\n      - type: "wait"\n        duration: 1\n',
+        encoding="utf-8",
+    )
+
+    mock_cfg = {"plugins": {"enabled_presets": ["devtools"]}}
+    with (
+        patch("core.plugins.plugin_manager.config", mock_cfg),
+        patch(
+            "core.plugins.plugin_manager.update_yaml_plugin_preset"
+        ) as mock_update_yaml,
+    ):
+        pm = PluginManager(builtin_dir, user_plugins_dir=user_dir)
+        assert pm.available_plugins["meu_projeto"]["is_enabled"] is True
+        assert "abrir_meu_projeto" in pm.intents
+
+        pm.set_plugin_enabled("meu_projeto", False)
+        assert pm.available_plugins["meu_projeto"]["is_enabled"] is False
+        assert "abrir_meu_projeto" not in pm.intents
+        mock_update_yaml.assert_called_with(
+            "meu_projeto", False, list_key="disabled_presets"
+        )
+
+        pm.set_plugin_enabled("meu_projeto", True)
+        assert pm.available_plugins["meu_projeto"]["is_enabled"] is True
+        assert "abrir_meu_projeto" in pm.intents
+        mock_update_yaml.assert_called_with(
+            "meu_projeto", True, list_key="disabled_presets"
+        )
+
+        # Simulate YAML safe_load returning None for an empty disabled_presets key
+        mock_cfg["plugins"]["disabled_presets"] = None
+        pm.set_plugin_enabled("meu_projeto", False)
+        assert pm.available_plugins["meu_projeto"]["is_enabled"] is False
+        assert mock_cfg["plugins"]["disabled_presets"] == ["meu_projeto"]
