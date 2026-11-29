@@ -116,7 +116,6 @@ tools:
     # Apenas os diretórios abaixo podem ser inspecionados ou manipulados:
     allowed_workspaces:
       - "."
-      - "C:\\Programacao\\python-jarvis"
     git:
       allow_commit: true            # Permite commitar após autorização na tela
       max_diff_lines: 300           # Proteção contra diffs massivos

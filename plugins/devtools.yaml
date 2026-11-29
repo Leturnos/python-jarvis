@@ -46,10 +46,6 @@ commands:
         name: "preparar_ambiente"
       - type: "type_and_enter"
         text: "code ."
-      - type: "wait"
-        duration: 0.5
-      - type: "type_and_enter"
-        text: "agy"
 
   - intent: "abrir_terminal"
     phrases:
