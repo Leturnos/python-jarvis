@@ -243,6 +243,8 @@ def test_main_execution_flow(tmp_path):
         fake_exe = tmp_path / "dist" / "Jarvis" / "Jarvis.exe"
         fake_exe.parent.mkdir(parents=True)
         fake_exe.write_bytes(b"exe")
+        fake_zip = tmp_path / "Jarvis.zip"
+        fake_zip.write_bytes(b"zip-payload")
 
         with (
             patch("scripts.build_exe.verify_prerequisites", return_value=True),
@@ -256,13 +258,14 @@ def test_main_execution_flow(tmp_path):
             patch("scripts.build_exe.print_report") as mock_report,
             patch(
                 "scripts.build_exe.create_release_zip",
-                return_value=tmp_path / "Jarvis.zip",
+                return_value=fake_zip,
             ) as mock_zip,
         ):
             ret = main()
             assert ret == 0
             mock_report.assert_called_once()
             mock_zip.assert_called_once()
+            assert (tmp_path / "SHA256SUMS.txt").exists()
     finally:
         if str(ROOT_DIR) in sys.path:
             sys.path.remove(str(ROOT_DIR))
@@ -342,3 +345,32 @@ def test_create_release_zip_packages_cleanly(tmp_path):
         assert not any(".pyc" in name for name in namelist)
         assert not any(name.startswith("Jarvis/logs/") for name in namelist)
         assert not any(name.startswith("Jarvis/data/") for name in namelist)
+
+
+def test_create_release_zip_includes_media_catalog(tmp_path):
+    import zipfile
+
+    from scripts.create_release_zip import create_release_zip
+
+    jd = tmp_path / "Jarvis"
+    (jd / "data" / "media").mkdir(parents=True)
+    (jd / "data" / "media" / "playlists.json").write_text("{}", encoding="utf-8")
+    (jd / "data" / "history.db").write_text("x", encoding="utf-8")
+    (jd / "Jarvis.exe").write_text("x", encoding="utf-8")
+
+    names = zipfile.ZipFile(create_release_zip("v1.0.0", dist_dir=tmp_path)).namelist()
+    assert "Jarvis/data/media/playlists.json" in names
+    assert not any(n.endswith("history.db") for n in names)
+
+
+def test_write_checksums_matches_hashlib(tmp_path):
+    import hashlib
+
+    from scripts.create_release_zip import write_checksums
+
+    f = tmp_path / "Jarvis-windows-x64.zip"
+    f.write_bytes(b"abc")
+    checksum_file = write_checksums([f])
+    assert checksum_file == tmp_path / "SHA256SUMS.txt"
+    line = checksum_file.read_text("utf-8").strip()
+    assert line == f"{hashlib.sha256(b'abc').hexdigest()}  Jarvis-windows-x64.zip"

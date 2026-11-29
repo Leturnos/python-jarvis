@@ -20,12 +20,13 @@ DIST_DIR = ROOT_DIR / "dist" / "Jarvis"
 EXE_FILE = DIST_DIR / "Jarvis.exe"
 
 try:
-    from scripts.create_release_zip import create_release_zip
+    from scripts.create_release_zip import create_release_zip, write_checksums
 except ImportError:
     try:
-        from create_release_zip import create_release_zip
+        from create_release_zip import create_release_zip, write_checksums
     except ImportError:
         create_release_zip = None  # type: ignore[assignment]
+        write_checksums = None  # type: ignore[assignment]
 
 
 def generate_icon_if_needed(icon_path: Path | None = None) -> Path:
@@ -282,6 +283,9 @@ def main() -> int:
 
             zip_path = create_release_zip(dist_dir=DIST_DIR.parent)
             logger.info(f"Release ZIP archive successfully created: {zip_path}")
+            if write_checksums is not None:
+                checksum_path = write_checksums([zip_path])
+                logger.info(f"Release SHA256SUMS successfully written: {checksum_path}")
         except Exception as exc:
             logger.error(f"Failed to create release ZIP: {exc}")
             return 1
