@@ -138,5 +138,26 @@ def test_settings_tab_phrase_kits_and_voice_selector_ui():
     assert tab.voice_preview_btn.isEnabled() is tab.voice_mgr.is_voice_installed(
         "jarvis_mk3"
     )
+
+
+def test_settings_tab_phrase_kit_buttons_align_flush_with_right_edge():
+    app = QApplication.instance() or QApplication([])
+    tab = SettingsTab()
+    # Wide viewport ensures available space exceeds natural button width even with fallback fonts
+    tab.resize(1100, 600)
+    tab.sub_pivot.setCurrentItem("ai_keys")
+    tab.sub_stack.setCurrentWidget(tab.pane_ai_keys)
+    tab.show()
+    app.processEvents()
+
+    kit_buttons = list(tab.phrase_kit_buttons.values())
+    assert len(kit_buttons) == 4
+    combo_geom = tab.proactivity_combo.geometry()
+    assert combo_geom.width() > 200
+    first_btn_left = kit_buttons[0].geometry().left()
+    last_btn_right = kit_buttons[-1].geometry().right()
+    assert abs(first_btn_left - combo_geom.left()) <= 1
+    assert abs(last_btn_right - combo_geom.right()) <= 1
+    tab.close()
     assert tab.voice_dl_status_lbl.wordWrap() is True
     assert tab.input_device_combo.maximumWidth() <= 380

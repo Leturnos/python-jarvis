@@ -1085,11 +1085,14 @@ class SettingsTab(QWidget):
 
         # Quick Phrase Kit presets row
         kit_row = QHBoxLayout()
-        kit_row.setSpacing(6)
+        kit_row.setSpacing(8)
         kit_lbl = BodyLabel("Kits de Frases:", ai_card)
         kit_lbl.setFixedWidth(155)
         kit_row.addWidget(kit_lbl)
 
+        kit_btns_layout = QHBoxLayout()
+        kit_btns_layout.setContentsMargins(0, 0, 0, 0)
+        kit_btns_layout.setSpacing(6)
         self.phrase_kit_buttons: dict[str, PushButton] = {}
         for kit_name in STAGE_PHRASE_PRESETS:
             kit_btn = PushButton(kit_name, ai_card)
@@ -1098,8 +1101,8 @@ class SettingsTab(QWidget):
                 lambda checked=False, k=kit_name: self._apply_phrase_kit(k)
             )
             self.phrase_kit_buttons[kit_name] = kit_btn
-            kit_row.addWidget(kit_btn)
-        kit_row.addStretch(1)
+            kit_btns_layout.addWidget(kit_btn, 1)
+        kit_row.addLayout(kit_btns_layout, 1)
         ai_layout.addLayout(kit_row)
 
         va_cfg = config.get("voice_activation", {})
