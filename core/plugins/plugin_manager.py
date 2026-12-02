@@ -1,6 +1,8 @@
 import glob
+import hashlib
 import os
 import re
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -12,6 +14,94 @@ from core.infra.logger_config import logger
 from core.shared.paths import get_app_root, get_user_plugins_dir
 
 _UNRESOLVED_ENV_VAR_RE = re.compile(r"\$\{([A-Z0-9_]+)\}")
+_YAML_ID_FALLBACK_RE = re.compile(
+    r'^\s*id\s*:\s*["\']?([A-Za-z0-9_-]+)["\']?', re.MULTILINE
+)
+USER_PLUGINS_README_FILENAME = "LEIA-ME.txt"
+USER_PLUGINS_README_CONTENT = """\
+========================================================================
+JARVIS AI — PASTA DE PLUGINS DO USUÁRIO
+========================================================================
+
+Os arquivos .yaml (ou .yml / .json) salvos nesta pasta são carregados
+automaticamente pelo Jarvis e SOBREVIVEM A TODAS AS ATUALIZAÇÕES.
+
+------------------------------------------------------------------------
+1. COMO PERSONALIZAR UM PLUGIN OFICIAL
+------------------------------------------------------------------------
+- Na aba "Plugins" do Jarvis, clique em "Personalizar" no card desejado.
+- O Jarvis copia o YAML oficial para esta pasta e abre o arquivo para
+  edição.
+- Assim que você editar, salvar e clicar em "Recarregar", seu arquivo
+  passa a sobrescrever o plugin oficial automaticamente.
+- Se houver algum erro de sintaxe ou estrutura no arquivo editado, o
+  Jarvis mantém o plugin oficial funcionando como fallback e avisa no
+  card para você corrigir.
+- Para voltar ao plugin oficial original, clique em "Restaurar padrão"
+  no card do plugin (ou apague o arquivo personalizado desta pasta e
+  clique em "Recarregar").
+
+------------------------------------------------------------------------
+2. COMO CRIAR UM NOVO PLUGIN DO ZERO
+------------------------------------------------------------------------
+Crie um arquivo com extensão .yaml nesta pasta (ex: meu_plugin.yaml)
+seguindo a estrutura abaixo. Novos plugins criados aqui já entram
+ativos por padrão.
+
+Exemplo (meu_plugin.yaml):
+
+id: "meu_plugin"
+name: "Meus Comandos"
+description: "Atalhos personalizados do meu dia a dia"
+category: "Geral"
+version: "1.0.0"
+
+commands:
+  - intent: "abrir_meu_site"
+    phrases:
+      - "abrir meu site"
+      - "ir para meu site"
+    description: "Abre meu portal favorito no navegador"
+    risk_level: "safe"
+    actions:
+      - type: "system_open"
+        target: "https://example.com"
+
+  - intent: "atalho_exemplo"
+    phrases:
+      - "rodar atalho exemplo"
+    description: "Executa um atalho de teclado"
+    risk_level: "safe"
+    actions:
+      - type: "keyboard_shortcut"
+        keys: ["ctrl", "shift", "p"]
+
+Dica: você pode referenciar variáveis do arquivo .env usando ${NOME_VAR}.
+
+------------------------------------------------------------------------
+3. COMO APLICAR AS ALTERAÇÕES
+------------------------------------------------------------------------
+Depois de criar ou salvar um arquivo .yaml, volte para a aba "Plugins"
+do Jarvis e clique no botão "Recarregar" (ícone de sincronizar).
+
+(Este arquivo LEIA-ME.txt é ignorado pelo carregador de plugins.)
+"""
+
+
+def _file_content_hash(path: Path) -> str:
+    """Computes a line-ending-normalized SHA-256 digest of a plugin file."""
+    raw = path.read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def ensure_user_plugins_readme(user_dir: str | Path) -> Path:
+    """Creates LEIA-ME.txt inside the user plugins directory if missing (never overwrites)."""
+    target_dir = Path(user_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    readme_path = target_dir / USER_PLUGINS_README_FILENAME
+    if not readme_path.exists():
+        readme_path.write_text(USER_PLUGINS_README_CONTENT, encoding="utf-8")
+    return readme_path
 
 
 def find_unresolved_env_vars(actions: list[dict[str, Any]]) -> list[str]:
@@ -61,6 +151,8 @@ class PluginManager:
         ] = {}  # Map of intent_name -> { description, risk_level, actions, phrases, plugin_name, plugin_id }
         self.available_plugins: dict[str, dict[str, Any]] = {}
         self._builtin_plugin_ids: set[str] = set()
+        self._builtin_plugins_meta: dict[str, dict[str, str]] = {}
+        self.plugin_load_errors: list[dict[str, Any]] = []
         self._change_listeners: list[Callable[[], None]] = []
         self.load_plugins()
 
@@ -162,23 +254,181 @@ class PluginManager:
         """Resolves 'include' actions by replacing them with shared actions."""
         resolved: list[dict[str, Any]] = []
         for action in actions:
-            if action.get("type") == "include":
+            if not isinstance(action, dict):
+                raise ValueError(
+                    f"Plugin '{plugin_name}': Each action must be a YAML mapping."
+                )
+            action_type = action.get("type")
+            if not isinstance(action_type, str) or not action_type.strip():
+                raise ValueError(
+                    f"Plugin '{plugin_name}': Every action must define a non-empty 'type'."
+                )
+            if action_type == "include":
                 ref_name = action.get("name")
-                if ref_name in shared_actions:
-                    resolved.extend(shared_actions[ref_name])
-                else:
-                    logger.error(
+                if not isinstance(ref_name, str) or ref_name not in shared_actions:
+                    raise ValueError(
                         f"Plugin '{plugin_name}': Shared action '{ref_name}' not found."
                     )
+                included = shared_actions[ref_name]
+                if not isinstance(included, list) or not included:
+                    raise ValueError(
+                        f"Plugin '{plugin_name}': Shared action '{ref_name}' must be a non-empty list."
+                    )
+                for sub_action in included:
+                    if (
+                        not isinstance(sub_action, dict)
+                        or not isinstance(sub_action.get("type"), str)
+                        or not sub_action["type"].strip()
+                    ):
+                        raise ValueError(
+                            f"Plugin '{plugin_name}': Invalid action inside shared action '{ref_name}'."
+                        )
+                    resolved.append(sub_action)
             else:
                 resolved.append(action)
         return resolved
+
+    def _seed_user_plugins_readme_if_empty(self, directory: str) -> None:
+        """Seeds LEIA-ME.txt in an empty existing user plugins directory."""
+        user_path = Path(directory)
+        if not user_path.exists():
+            return
+        if (user_path / USER_PLUGINS_README_FILENAME).exists():
+            return
+        has_plugins = bool(
+            glob.glob(os.path.join(directory, "*.yaml"))
+            or glob.glob(os.path.join(directory, "*.yml"))
+            or glob.glob(os.path.join(directory, "*.json"))
+        )
+        if not has_plugins:
+            try:
+                ensure_user_plugins_readme(user_path)
+            except OSError as e:
+                logger.warning(f"Could not create user plugins readme: {e}")
+
+    def customize_plugin(self, plugin_id: str) -> Path:
+        """Copies a built-in plugin YAML to the user plugins directory for editing,
+        or returns the existing user plugin path without overwriting user edits.
+        """
+        if plugin_id not in self.available_plugins:
+            raise KeyError(f"Plugin '{plugin_id}' not found.")
+
+        plugin_meta = self.available_plugins[plugin_id]
+
+        # If a broken user override exists for this built-in plugin, open it for fixing
+        override_error_file = plugin_meta.get("override_error_file")
+        if override_error_file:
+            broken_path = Path(override_error_file).resolve()
+            if broken_path.exists():
+                return broken_path
+
+        source_file = Path(plugin_meta["file_path"]).resolve()
+
+        if plugin_meta.get("source") == "user":
+            if not source_file.exists():
+                raise FileNotFoundError(f"User plugin file not found: {source_file}")
+            return source_file
+
+        if not self.user_plugins_dir:
+            raise ValueError("User plugins directory is not configured.")
+
+        user_dir = Path(self.user_plugins_dir).resolve()
+        if user_dir == Path(self.plugins_dir).resolve():
+            raise ValueError(
+                "User plugins directory must be distinct from built-in plugins directory."
+            )
+
+        user_dir.mkdir(parents=True, exist_ok=True)
+        filename = source_file.name
+        if not filename or filename in {".", ".."}:
+            raise ValueError(f"Invalid source plugin filename: {source_file}")
+
+        target_path = (user_dir / filename).resolve()
+        if target_path.parent != user_dir:
+            raise ValueError(
+                f"Resolved target path escapes user plugins directory: {target_path}"
+            )
+
+        owned_by_other = any(
+            other_id != plugin_id
+            and Path(other_meta["file_path"]).resolve() == target_path
+            for other_id, other_meta in self.available_plugins.items()
+        )
+        if target_path.exists() and owned_by_other:
+            safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", plugin_id).strip("_") or "plugin"
+            suffix = source_file.suffix or ".yaml"
+            target_path = (user_dir / f"{safe_id}_custom{suffix}").resolve()
+            if target_path.parent != user_dir:
+                raise ValueError(
+                    f"Resolved target path escapes user plugins directory: {target_path}"
+                )
+
+        if not target_path.exists():
+            if not source_file.exists():
+                raise FileNotFoundError(f"Source plugin file not found: {source_file}")
+            shutil.copy2(source_file, target_path)
+            logger.info(
+                f"Copied built-in plugin '{plugin_id}' to user plugins directory: {target_path}"
+            )
+
+        try:
+            ensure_user_plugins_readme(user_dir)
+        except OSError as e:
+            logger.warning(f"Could not create user plugins readme: {e}")
+
+        self.load_plugins()
+        self._notify_listeners()
+        return target_path
+
+    def restore_default_plugin(self, plugin_id: str) -> bool:
+        """Removes the user's custom override for a built-in plugin and reloads defaults."""
+        if plugin_id not in self.available_plugins:
+            raise KeyError(f"Plugin '{plugin_id}' not found.")
+        if plugin_id not in self._builtin_plugin_ids:
+            raise ValueError(
+                f"Plugin '{plugin_id}' has no built-in default to restore."
+            )
+        if not self.user_plugins_dir:
+            raise ValueError("User plugins directory is not configured.")
+
+        user_dir = Path(self.user_plugins_dir).resolve()
+        plugin_meta = self.available_plugins[plugin_id]
+
+        candidate_paths: list[Path] = []
+        if plugin_meta.get("source") == "user" and plugin_meta.get("file_path"):
+            candidate_paths.append(Path(plugin_meta["file_path"]).resolve())
+        if plugin_meta.get("override_error_file"):
+            candidate_paths.append(Path(plugin_meta["override_error_file"]).resolve())
+
+        removed = False
+        seen: set[Path] = set()
+        for candidate in candidate_paths:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            if candidate.parent != user_dir:
+                raise ValueError(
+                    f"Refusing to remove file outside user plugins directory: {candidate}"
+                )
+            if candidate.exists():
+                candidate.unlink()
+                removed = True
+                logger.info(
+                    f"Removed custom override for built-in plugin '{plugin_id}': {candidate}"
+                )
+
+        if removed:
+            self.load_plugins()
+            self._notify_listeners()
+        return removed
 
     def load_plugins(self) -> None:
         """Loads all YAML/JSON plugin files from built-in and user plugin directories."""
         self.intents.clear()
         self.available_plugins.clear()
         self._builtin_plugin_ids.clear()
+        self._builtin_plugins_meta.clear()
+        self.plugin_load_errors.clear()
 
         self._load_plugins_from_dir(
             self.plugins_dir, source="builtin", create_if_missing=True
@@ -193,6 +443,7 @@ class PluginManager:
             except OSError:
                 same_dir = self.user_plugins_dir == self.plugins_dir
             if not same_dir:
+                self._seed_user_plugins_readme_if_empty(self.user_plugins_dir)
                 self._load_plugins_from_dir(
                     self.user_plugins_dir, source="user", create_if_missing=False
                 )
@@ -223,25 +474,107 @@ class PluginManager:
         )
 
         for file_path in plugin_files:
+            inferred_id = Path(file_path).stem
+            raw_text = ""
             try:
                 with open(file_path, encoding="utf-8") as f:
-                    plugin_data = yaml.safe_load(f)
+                    raw_text = f.read()
 
-                if not plugin_data or "commands" not in plugin_data:
-                    logger.warning(f"Invalid or empty plugin file: {file_path}")
-                    continue
+                plugin_data = yaml.safe_load(raw_text)
+                if not isinstance(plugin_data, dict) or "commands" not in plugin_data:
+                    raise ValueError("Arquivo vazio ou sem seção 'commands'.")
 
-                stem_id = Path(file_path).stem
-                plugin_id = str(plugin_data.get("id") or stem_id).strip()
-                plugin_name = plugin_data.get("name", plugin_id)
-                plugin_desc = plugin_data.get("description", "")
-                plugin_category = plugin_data.get("category", "Geral")
+                raw_id = plugin_data.get("id")
+                if raw_id is not None and not isinstance(raw_id, str | int):
+                    raise ValueError("Campo 'id' deve ser texto.")
+                plugin_id = str(raw_id or inferred_id).strip()
+                if not plugin_id:
+                    raise ValueError("Campo 'id' não pode ser vazio.")
+                inferred_id = plugin_id
+
+                plugin_name = str(plugin_data.get("name") or plugin_id)
+                plugin_desc = str(plugin_data.get("description") or "")
+                plugin_category = str(plugin_data.get("category") or "Geral")
                 plugin_version = str(plugin_data.get("version", "1.0.0"))
+
+                raw_shared_actions = plugin_data.get("shared_actions")
+                if raw_shared_actions is None:
+                    raw_shared_actions = {}
+                elif not isinstance(raw_shared_actions, dict):
+                    raise ValueError(
+                        "Seção 'shared_actions' deve ser um mapeamento YAML."
+                    )
+
+                raw_commands = plugin_data.get("commands")
+                if not isinstance(raw_commands, list) or not raw_commands:
+                    raise ValueError(
+                        "Seção 'commands' deve ser uma lista com ao menos um comando."
+                    )
+
+                shared_actions = self._expand_vars(raw_shared_actions)
+                commands = self._expand_vars(raw_commands)
+
+                plugin_missing_env: set[str] = set()
+                prepared_commands: list[
+                    tuple[dict[str, Any], list[dict[str, Any]], list[str]]
+                ] = []
+                for idx, cmd in enumerate(commands):
+                    if not isinstance(cmd, dict):
+                        raise ValueError(
+                            f"Comando #{idx + 1} deve ser um mapeamento YAML."
+                        )
+                    intent = cmd.get("intent")
+                    if not isinstance(intent, str) or not intent.strip():
+                        raise ValueError(
+                            f"Comando #{idx + 1} deve definir um 'intent' não vazio."
+                        )
+                    phrases = cmd.get("phrases", [])
+                    if phrases is None:
+                        phrases = []
+                    if not isinstance(phrases, list) or not all(
+                        isinstance(p, str) for p in phrases
+                    ):
+                        raise ValueError(
+                            f"Campo 'phrases' do comando '{intent}' deve ser uma lista de textos."
+                        )
+                    raw_actions = cmd.get("actions")
+                    if not isinstance(raw_actions, list) or not raw_actions:
+                        raise ValueError(
+                            f"Comando '{intent}' deve definir uma lista não vazia em 'actions'."
+                        )
+
+                    resolved_actions = self._resolve_actions(
+                        raw_actions, shared_actions, plugin_name
+                    )
+                    if not resolved_actions:
+                        raise ValueError(
+                            f"Comando '{intent}' não possui ações válidas após resolução."
+                        )
+                    unresolved = find_unresolved_env_vars(resolved_actions)
+                    plugin_missing_env.update(unresolved)
+                    prepared_commands.append((cmd, resolved_actions, unresolved))
+
+                # Validation passed! Now compare content hash before applying user override.
+                file_hash = _file_content_hash(Path(file_path))
+                if (
+                    source == "user"
+                    and plugin_id in self._builtin_plugins_meta
+                    and file_hash
+                    == self._builtin_plugins_meta[plugin_id]["content_hash"]
+                ):
+                    logger.debug(
+                        f"User plugin copy '{plugin_id}' ({file_path}) matches built-in hash; keeping built-in definition."
+                    )
+                    continue
 
                 if source == "builtin":
                     self._builtin_plugin_ids.add(plugin_id)
+                    self._builtin_plugins_meta[plugin_id] = {
+                        "file_path": str(Path(file_path).resolve()),
+                        "content_hash": file_hash,
+                    }
 
-                # Drop intents previously registered by an overridden plugin with the same ID
+                # Atomically drop stale intents only after the replacement plugin is 100% validated
                 if plugin_id in self.available_plugins:
                     stale_intents = [
                         k
@@ -255,25 +588,7 @@ class PluginManager:
                     )
 
                 is_enabled = self.is_plugin_enabled(plugin_id, source=source)
-
-                raw_shared_actions = plugin_data.get("shared_actions", {})
-                shared_actions = self._expand_vars(raw_shared_actions)
-                commands = self._expand_vars(plugin_data["commands"])
-
-                plugin_missing_env: set[str] = set()
-                prepared_commands: list[
-                    tuple[dict[str, Any], list[dict[str, Any]], list[str]]
-                ] = []
-                if isinstance(commands, list):
-                    for cmd in commands:
-                        if not isinstance(cmd, dict):
-                            continue
-                        resolved_actions = self._resolve_actions(
-                            cmd.get("actions", []), shared_actions, plugin_name
-                        )
-                        unresolved = find_unresolved_env_vars(resolved_actions)
-                        plugin_missing_env.update(unresolved)
-                        prepared_commands.append((cmd, resolved_actions, unresolved))
+                has_builtin = plugin_id in self._builtin_plugin_ids
 
                 # Store metadata regardless of enabled status for UI management
                 self.available_plugins[plugin_id] = {
@@ -284,6 +599,11 @@ class PluginManager:
                     "version": plugin_version,
                     "file_path": file_path,
                     "source": source,
+                    "is_customized": source == "user",
+                    "has_builtin": has_builtin,
+                    "can_restore_default": source == "user" and has_builtin,
+                    "override_error": None,
+                    "override_error_file": None,
                     "is_enabled": is_enabled,
                     "missing_env": sorted(plugin_missing_env),
                     "commands_count": len(prepared_commands),
@@ -291,7 +611,7 @@ class PluginManager:
                         {
                             "intent": cmd.get("intent", ""),
                             "description": cmd.get("description", ""),
-                            "phrases": cmd.get("phrases", []),
+                            "phrases": cmd.get("phrases") or [],
                             "risk_level": cmd.get("risk_level", "safe"),
                         }
                         for cmd, _, _ in prepared_commands
@@ -307,11 +627,7 @@ class PluginManager:
 
                 registered_count = 0
                 for cmd, resolved_actions, unresolved in prepared_commands:
-                    intent = cmd.get("intent")
-                    if not intent:
-                        logger.warning(f"Command without intent found in {plugin_name}")
-                        continue
-
+                    intent = str(cmd["intent"]).strip()
                     if unresolved:
                         logger.warning(
                             f"Skipping intent '{intent}' in plugin '{plugin_id}': "
@@ -327,7 +643,7 @@ class PluginManager:
                     self.intents[intent] = {
                         "description": cmd.get("description", ""),
                         "risk_level": cmd.get("risk_level", "safe"),
-                        "phrases": cmd.get("phrases", []),
+                        "phrases": cmd.get("phrases") or [],
                         "actions": resolved_actions,
                         "plugin_name": plugin_name,
                         "plugin_id": plugin_id,
@@ -339,7 +655,36 @@ class PluginManager:
                 )
 
             except Exception as e:
-                logger.error(f"Failed to load plugin {file_path}: {e}")
+                if raw_text and inferred_id == Path(file_path).stem:
+                    id_match = _YAML_ID_FALLBACK_RE.search(raw_text)
+                    if id_match:
+                        inferred_id = id_match.group(1).strip()
+
+                fallback_to_builtin = (
+                    source == "user" and inferred_id in self._builtin_plugin_ids
+                )
+                resolved_path = str(Path(file_path).resolve())
+                self.plugin_load_errors.append(
+                    {
+                        "file_path": resolved_path,
+                        "file_name": Path(file_path).name,
+                        "plugin_id": inferred_id,
+                        "source": source,
+                        "error": str(e),
+                        "fallback_to_builtin": fallback_to_builtin,
+                    }
+                )
+                if fallback_to_builtin and inferred_id in self.available_plugins:
+                    self.available_plugins[inferred_id]["override_error"] = str(e)
+                    self.available_plugins[inferred_id]["override_error_file"] = (
+                        resolved_path
+                    )
+                    self.available_plugins[inferred_id]["can_restore_default"] = True
+                    logger.warning(
+                        f"User override '{file_path}' failed ({e}); keeping built-in plugin '{inferred_id}' as fallback."
+                    )
+                else:
+                    logger.error(f"Failed to load plugin {file_path}: {e}")
 
     def get_intents(self) -> list[dict[str, Any]]:
         """Returns a list of all loaded active intent names, descriptions and phrases."""
