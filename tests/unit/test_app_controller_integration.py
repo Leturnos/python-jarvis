@@ -1,8 +1,15 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
 from PySide6.QtWidgets import QApplication
 
 from core.ui.app_controller import QtAppController
+
+
+@pytest.fixture(autouse=True)
+def _disable_boot_update_thread():
+    with patch.object(QtAppController, "_start_boot_update_check"):
+        yield
 
 
 def test_app_controller_initialization():
@@ -372,3 +379,141 @@ def test_show_window_centers_main_window_on_screen():
                 == (1040 - controller.main_window.height()) // 2
             )
             controller.main_window.hide()
+
+
+def test_quit_app_is_idempotent_and_ignores_reentrant_calls():
+    import threading
+
+    app = QApplication.instance() or QApplication([])
+    stop_event = threading.Event()
+    with patch.object(QtAppController, "_start_boot_update_check"):
+        controller = QtAppController(
+            app, MagicMock(), MagicMock(), stop_event=stop_event
+        )
+        controller.tray_icon.hide = MagicMock()
+        controller.main_window.hide = MagicMock()
+
+        with patch("os._exit") as mock_exit:
+            controller.quit_app()
+            # Re-entrant calls from both main thread and background thread must be ignored
+            controller.quit_app()
+            worker = threading.Thread(target=controller.quit_app)
+            worker.start()
+            worker.join(timeout=2.0)
+
+        controller.tray_icon.hide.assert_called_once()
+        mock_exit.assert_called_once_with(0)
+
+
+def test_quit_app_from_background_thread_marshals_to_main_thread():
+    import threading
+
+    app = QApplication.instance() or QApplication([])
+    with patch.object(QtAppController, "_start_boot_update_check"):
+        controller = QtAppController(app, MagicMock(), MagicMock())
+        called_threads: list[threading.Thread] = []
+        controller.tray_icon.hide = MagicMock(
+            side_effect=lambda: called_threads.append(threading.current_thread())
+        )
+        controller.main_window.hide = MagicMock(
+            side_effect=lambda: called_threads.append(threading.current_thread())
+        )
+
+        with patch("os._exit") as mock_exit:
+            try:
+                bg_thread = threading.Thread(target=controller.quit_app)
+                bg_thread.start()
+                bg_thread.join(timeout=2.0)
+
+                # Background thread must NEVER touch Qt widgets directly
+                assert called_threads == []
+                mock_exit.assert_not_called()
+
+                # Processing queued Qt signal on main GUI thread performs teardown cleanly
+                app.processEvents()
+
+                assert len(called_threads) >= 2
+                assert all(t is threading.main_thread() for t in called_threads)
+                mock_exit.assert_called_once_with(0)
+                assert controller._quit_watchdog is None
+            finally:
+                if hasattr(controller, "_cancel_quit_watchdog"):
+                    controller._cancel_quit_watchdog()
+
+
+def test_quit_app_skips_keyboard_unhook_when_no_hook_registered():
+    app = QApplication.instance() or QApplication([])
+    with patch.object(QtAppController, "_start_boot_update_check"):
+        controller = QtAppController(app, MagicMock(), MagicMock())
+        with (
+            patch("keyboard.unhook_all") as mock_unhook,
+            patch("os._exit") as mock_exit,
+        ):
+            controller.quit_app()
+            mock_unhook.assert_not_called()
+            mock_exit.assert_called_once_with(0)
+
+
+def test_quit_app_calls_keyboard_unhook_only_when_hook_registered():
+    app = QApplication.instance() or QApplication([])
+    with patch.object(QtAppController, "_start_boot_update_check"):
+        controller = QtAppController(app, MagicMock(), MagicMock())
+        controller._cp_hook_registered = True
+        with (
+            patch("keyboard.unhook_all") as mock_unhook,
+            patch("os._exit") as mock_exit,
+        ):
+            controller.quit_app()
+            mock_unhook.assert_called_once()
+            mock_exit.assert_called_once_with(0)
+
+
+def test_quit_app_watchdog_guarantees_exit_when_teardown_stalls():
+    import threading
+
+    app = QApplication.instance() or QApplication([])
+    with patch.object(QtAppController, "_start_boot_update_check"):
+        controller = QtAppController(app, MagicMock(), MagicMock())
+        controller._QUIT_WATCHDOG_TIMEOUT_SEC = 0.05
+        watchdog_fired = threading.Event()
+
+        def fake_exit(code: int) -> None:
+            if code == 0:
+                watchdog_fired.set()
+
+        def stalled_hide() -> None:
+            # Simulate a Win32/Qt teardown hang; unblock once watchdog fires
+            watchdog_fired.wait(timeout=2.0)
+
+        controller.main_window.hide = MagicMock(side_effect=stalled_hide)
+
+        with patch("os._exit", side_effect=fake_exit) as mock_exit:
+            controller.quit_app()
+
+        assert watchdog_fired.is_set()
+        assert mock_exit.call_count >= 1
+        assert controller._quit_watchdog is None
+
+
+def test_restart_application_sets_quitting_and_skips_unused_keyboard_unhook():
+    app = QApplication.instance() or QApplication([])
+    with patch.object(QtAppController, "_start_boot_update_check"):
+        controller = QtAppController(app, MagicMock(), MagicMock())
+        controller._cp_poll_timer = MagicMock()
+
+        with (
+            patch("keyboard.unhook_all") as mock_unhook,
+            patch("core.ui.app_controller.subprocess.Popen") as mock_popen,
+            patch("os._exit") as mock_exit,
+        ):
+            controller.restart_application()
+            # Subsequent re-entrant quit_app must be ignored
+            controller.quit_app()
+
+            assert controller._is_quitting is True
+            mock_unhook.assert_not_called()
+            controller._cp_poll_timer.stop.assert_called_once()
+            mock_popen.assert_called_once()
+            assert "--restart" in mock_popen.call_args[0][0]
+            mock_exit.assert_called_once_with(0)
+            assert controller._quit_watchdog is None

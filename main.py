@@ -127,6 +127,22 @@ def bring_existing_window_to_center(hwnd: int) -> None:
             pass
 
 
+def run_controller_loop(
+    controller: Any,
+    stop_event: threading.Event,
+    app_controller: Any,
+) -> None:
+    """Runs JarvisController on a worker thread and triggers shutdown only on unexpected exit."""
+    try:
+        controller.start()
+    except Exception as e:
+        logger.exception(f"Fatal error in JarvisController thread: {e}")
+    finally:
+        # Normal quit/restart sets stop_event on the GUI thread before stopping the loop.
+        if not stop_event.is_set():
+            app_controller.quit_app()
+
+
 def main() -> None:
     # Anchor working directory to application root immediately on bootstrap
     os.chdir(get_app_root())
@@ -310,16 +326,11 @@ def main() -> None:
         audio_cue_manager=audio_cue_manager,
     )
 
-    def run_controller_safely() -> None:
-        try:
-            controller.start()
-        except Exception as e:
-            logger.exception(f"Fatal error in JarvisController thread: {e}")
-        finally:
-            # Tell Qt to quit if the backend crashes or stops
-            app_controller.quit_app()
-
-    controller_thread = threading.Thread(target=run_controller_safely, daemon=True)
+    controller_thread = threading.Thread(
+        target=run_controller_loop,
+        args=(controller, stop_event, app_controller),
+        daemon=True,
+    )
     controller_thread.start()
 
     exit_code = app.exec()

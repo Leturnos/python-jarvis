@@ -1,8 +1,15 @@
 from unittest.mock import MagicMock, patch
 
+import pytest
 from PySide6.QtWidgets import QApplication
 
 from core.ui.app_controller import QtAppController
+
+
+@pytest.fixture(autouse=True)
+def _disable_boot_update_thread():
+    with patch.object(QtAppController, "_start_boot_update_check"):
+        yield
 
 
 def test_onboarding_mode_triggers_settings_tab_focus():
@@ -148,3 +155,35 @@ def test_main_window_native_activate_message_wakes_hidden_window():
     app.processEvents()
     assert controller.main_window.isVisible() is True
     controller.main_window.hide()
+
+
+def test_run_controller_loop_skips_quit_app_on_normal_stop():
+    import threading
+
+    from main import run_controller_loop
+
+    stop_event = threading.Event()
+    controller = MagicMock()
+    controller.start.side_effect = stop_event.set
+    app_controller = MagicMock()
+
+    run_controller_loop(controller, stop_event, app_controller)
+
+    controller.start.assert_called_once()
+    app_controller.quit_app.assert_not_called()
+
+
+def test_run_controller_loop_calls_quit_app_on_unexpected_crash():
+    import threading
+
+    from main import run_controller_loop
+
+    stop_event = threading.Event()
+    controller = MagicMock()
+    controller.start.side_effect = RuntimeError("backend crash")
+    app_controller = MagicMock()
+
+    run_controller_loop(controller, stop_event, app_controller)
+
+    controller.start.assert_called_once()
+    app_controller.quit_app.assert_called_once()
