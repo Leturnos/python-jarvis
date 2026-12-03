@@ -1,6 +1,9 @@
+import ctypes
+import ctypes.wintypes
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+import win32gui
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QCursor, QGuiApplication, QIcon, QShowEvent
 from PySide6.QtWidgets import (
     QFrame,
@@ -12,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import SegmentedWidget
 
+from core.shared.constants import JARVIS_ACTIVATE_MESSAGE_NAME
 from core.shared.utils import get_resources_dir
 from core.ui.screen_position import calculate_screen_position
 from core.ui.tabs.history_tab import HistoryTab
@@ -25,6 +29,7 @@ __all__ = ["CloseTitleButton", "CustomTitleBar", "MainWindow"]
 
 class MainWindow(QMainWindow):
     minimized_to_tray = Signal()
+    activation_requested = Signal()
 
     def __init__(self, ui_adapter: Any) -> None:
         super().__init__()
@@ -32,6 +37,19 @@ class MainWindow(QMainWindow):
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFixedSize(640, 500)
+
+        try:
+            self._activate_msg_id: int = int(
+                win32gui.RegisterWindowMessage(JARVIS_ACTIVATE_MESSAGE_NAME)
+            )
+        except Exception:
+            self._activate_msg_id = 0
+
+        # Ensure a native HWND exists immediately so single-instance wakeup works even under --hidden
+        try:
+            self.winId()
+        except Exception:
+            pass
 
         icon_path = get_resources_dir() / "icon.ico"
         if icon_path.exists():
@@ -124,6 +142,20 @@ class MainWindow(QMainWindow):
         self._latest_snapshot = snapshot
         if self.isVisible():
             self.status_tab.update_from_snapshot(snapshot)
+
+    def nativeEvent(self, event_type: Any, message: Any) -> Any:  # noqa: N802
+        if self._activate_msg_id and event_type in (
+            b"windows_generic_MSG",
+            b"windows_dispatcher_MSG",
+        ):
+            try:
+                msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message == self._activate_msg_id:
+                    QTimer.singleShot(0, self.activation_requested.emit)
+                    return True, 0
+            except Exception:
+                pass
+        return super().nativeEvent(event_type, message)
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
         super().showEvent(event)

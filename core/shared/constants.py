@@ -2,6 +2,7 @@ import os
 
 # Unified Default LLM Configs
 DEFAULT_PROVIDER = "openrouter"
+JARVIS_ACTIVATE_MESSAGE_NAME = "JarvisAI_ActivateMainWindow"
 DEFAULT_MODELS = {
     "gemini": "gemini-2.5-flash",
     "openai": "gpt-4.1-mini",

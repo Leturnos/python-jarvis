@@ -52,40 +52,29 @@ def test_first_run_with_existing_key_shows_welcome_success():
             assert kwargs["parent"] == controller.main_window.status_tab
 
 
-def test_bring_existing_window_to_center_positions_and_focuses_window():
-    import win32con
-
+def test_bring_existing_window_to_center_posts_native_activate_message():
+    from core.shared.constants import JARVIS_ACTIVATE_MESSAGE_NAME
     from main import bring_existing_window_to_center
 
     with (
-        patch("main.win32gui.GetWindowRect", return_value=(100, 100, 740, 600)),
-        patch("main.win32api.GetCursorPos", return_value=(500, 500)),
-        patch("main.win32api.MonitorFromPoint", return_value=1),
-        patch(
-            "main.win32api.GetMonitorInfo",
-            return_value={"Work": (0, 0, 1920, 1040)},
-        ),
-        patch("main.win32gui.IsIconic", return_value=False),
-        patch("main.win32gui.SetWindowPos") as mock_set_pos,
+        patch("main.win32process.GetWindowThreadProcessId", return_value=(1, 4321)),
+        patch("main.ctypes.windll.user32.AllowSetForegroundWindow") as mock_allow_fg,
+        patch("main.win32gui.RegisterWindowMessage", return_value=0xC123) as mock_reg,
+        patch("main.win32gui.PostMessage") as mock_post,
         patch("main.win32gui.ShowWindow") as mock_show,
-        patch("main.win32gui.SetForegroundWindow") as mock_fg,
+        patch("main.win32gui.SetWindowPos") as mock_set_pos,
     ):
         bring_existing_window_to_center(9999)
 
-        mock_show.assert_called_once_with(9999, win32con.SW_SHOW)
-        mock_set_pos.assert_called_once_with(
-            9999,
-            win32con.HWND_TOP,
-            640,
-            270,
-            0,
-            0,
-            win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW,
-        )
-        mock_fg.assert_called_once_with(9999)
+        mock_reg.assert_called_once_with(JARVIS_ACTIVATE_MESSAGE_NAME)
+        mock_allow_fg.assert_called_once_with(4321)
+        mock_post.assert_called_once_with(9999, 0xC123, 0, 0)
+        # Must NOT bypass Qt visibility with raw cross-process ShowWindow/SetWindowPos
+        mock_show.assert_not_called()
+        mock_set_pos.assert_not_called()
 
 
-def test_bring_existing_window_to_center_restores_minimized_window_and_falls_back():
+def test_bring_existing_window_to_center_falls_back_when_post_message_fails():
     import win32con
 
     from main import bring_existing_window_to_center
@@ -103,6 +92,8 @@ def test_bring_existing_window_to_center_restores_minimized_window_and_falls_bac
         return (0, 0, 640, 500)
 
     with (
+        patch("main.win32gui.RegisterWindowMessage", return_value=0xC123),
+        patch("main.win32gui.PostMessage", side_effect=OSError("post failed")),
         patch("main.win32gui.GetWindowRect", side_effect=fake_get_rect),
         patch("main.win32api.GetCursorPos", side_effect=RuntimeError("no cursor")),
         patch(
@@ -127,3 +118,33 @@ def test_bring_existing_window_to_center_restores_minimized_window_and_falls_bac
             win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW,
         )
         mock_fg.assert_called_once_with(8888)
+
+
+def test_main_window_native_activate_message_wakes_hidden_window():
+    import ctypes
+    import ctypes.wintypes
+
+    app = QApplication.instance() or QApplication([])
+    ui_adapter = MagicMock()
+    ui_adapter.wakeword_name = "Hey Jarvis"
+    ui_adapter.visual_state_updated.connect = MagicMock()
+    tray_adapter = MagicMock()
+
+    controller = QtAppController(app, ui_adapter, tray_adapter)
+    controller.main_window.hide()
+    app.processEvents()
+    assert controller.main_window.isVisible() is False
+
+    msg = ctypes.wintypes.MSG()
+    msg.message = controller.main_window._activate_msg_id
+    assert msg.message != 0
+
+    handled, result = controller.main_window.nativeEvent(
+        b"windows_generic_MSG", ctypes.addressof(msg)
+    )
+    assert handled is True
+    assert result == 0
+
+    app.processEvents()
+    assert controller.main_window.isVisible() is True
+    controller.main_window.hide()

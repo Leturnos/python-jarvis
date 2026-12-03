@@ -10,6 +10,7 @@ import qdarktheme
 import win32api
 import win32con
 import win32gui
+import win32process
 from dotenv import dotenv_values
 from PySide6.QtWidgets import QApplication, QMessageBox
 from win32api import GetLastError
@@ -35,7 +36,7 @@ from core.infra.logger_config import logger
 from core.media.cv_matcher import TemplateMatcher
 from core.media.spotify_automator import SpotifyAutomator
 from core.runtime.monitor import MemoryMonitor
-from core.shared.constants import Timing
+from core.shared.constants import JARVIS_ACTIVATE_MESSAGE_NAME, Timing
 from core.shared.paths import get_app_root
 from core.ui.adapter import JarvisTrayAdapter, JarvisUIAdapter
 from core.ui.app_controller import QtAppController
@@ -60,9 +61,30 @@ sys.excepthook = qt_exception_hook
 
 
 def bring_existing_window_to_center(hwnd: int) -> None:
-    """Restores, centers on the active monitor work area, and focuses an existing Jarvis window."""
+    """Wakes, centers, and focuses an existing Jarvis window via native Qt message.
+
+    Posting a registered Win32 message lets the owning Qt event loop call
+    ``show_window()`` natively, preventing Qt/HWND visibility desync (frozen UI)
+    when the window was previously hidden to the system tray.
+    """
     try:
-        # Restore iconic (minimized) windows before reading rect so width/height reflect normal size
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if pid:
+                ctypes.windll.user32.AllowSetForegroundWindow(int(pid))
+        except Exception:
+            pass
+
+        msg_id = win32gui.RegisterWindowMessage(JARVIS_ACTIVATE_MESSAGE_NAME)
+        win32gui.PostMessage(hwnd, msg_id, 0, 0)
+        return
+    except Exception as e:
+        logger.debug(
+            f"Native activate PostMessage failed for window ({hwnd}): {e}. Falling back to Win32 restore."
+        )
+
+    try:
+        # Fallback for non-Qt windows (e.g. console fallback) or PostMessage failure
         show_cmd = win32con.SW_RESTORE if win32gui.IsIconic(hwnd) else win32con.SW_SHOW
         win32gui.ShowWindow(hwnd, show_cmd)
 
@@ -168,7 +190,7 @@ def main() -> None:
                 bring_existing_window_to_center(hwnd)
 
             logger.info("Jarvis is already running. Bringing it to foreground.")
-            time.sleep(1)
+            time.sleep(0.15)
             sys.exit(0)
 
     is_minimized = "--minimized" in sys.argv or "--hidden" in sys.argv

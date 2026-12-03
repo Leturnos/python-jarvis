@@ -79,6 +79,7 @@ class QtAppController(QObject):
         self.main_window = MainWindow(ui_adapter)
         if app_icon is not None:
             self.main_window.setWindowIcon(app_icon)
+        self.main_window.activation_requested.connect(self.show_window)
         self.main_window.settings_tab.restart_requested.connect(
             self.restart_application
         )
