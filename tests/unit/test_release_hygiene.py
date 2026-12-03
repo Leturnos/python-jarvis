@@ -23,3 +23,17 @@ def test_pyproject_description_is_not_placeholder():
     data = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
     assert data["project"]["description"] != "Add your description here"
     assert len(data["project"]["description"].strip()) > 10
+
+
+def test_shipped_llm_defaults_avoid_retired_models():
+    from core.shared.constants import DEFAULT_MODELS
+
+    cfg = yaml.safe_load((ROOT / "config.yaml").read_text("utf-8"))
+    providers = cfg["llm"]["providers"]
+    retired = {"gemini-2.5-flash", "google/gemini-2.5-flash", "claude-3-5-haiku-latest"}
+
+    for prov, entry in providers.items():
+        model = entry["model"]
+        assert model not in retired
+        expected = DEFAULT_MODELS[prov].removeprefix("openrouter/")
+        assert model == expected

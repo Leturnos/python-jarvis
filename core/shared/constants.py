@@ -4,11 +4,11 @@ import os
 DEFAULT_PROVIDER = "openrouter"
 JARVIS_ACTIVATE_MESSAGE_NAME = "JarvisAI_ActivateMainWindow"
 DEFAULT_MODELS = {
-    "gemini": "gemini-2.5-flash",
-    "openai": "gpt-4.1-mini",
-    "anthropic": "claude-3-5-haiku-latest",
+    "gemini": "gemini-3.1-flash-lite",
+    "openai": "gpt-6-luna",
+    "anthropic": "claude-haiku-5-5",
     "deepseek": "deepseek-chat",
-    "openrouter": "openrouter/google/gemini-2.5-flash",  # Explicit provider prefix for LiteLLM routing safety
+    "openrouter": "openrouter/openai/gpt-6-luna",  # Explicit provider prefix for LiteLLM routing safety
 }
 
 

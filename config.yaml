@@ -70,15 +70,15 @@ llm:
   active_provider: "openrouter"       # Provedor ativo: gemini, openai, anthropic, deepseek, openrouter
   providers:
     gemini:
-      model: "gemini-2.5-flash"
+      model: "gemini-3.1-flash-lite"
     openai:
-      model: "gpt-4.1-mini"
+      model: "gpt-6-luna"
     anthropic:
-      model: "claude-3-5-haiku-latest"
+      model: "claude-haiku-5-5"
     deepseek:
       model: "deepseek-chat"
     openrouter:
-      model: "google/gemini-2.5-flash"
+      model: "openai/gpt-6-luna"
 
 # Segurança e Confirmação de Ações de Risco
 dry_run:
