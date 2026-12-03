@@ -88,6 +88,7 @@ class PulsingMicOrb(QWidget):
         self.setFixedSize(96, 96)
         self._phase = 0.0
         self._state = JarvisState.IDLE
+        self._mic_unavailable = False
 
         self._timer = QTimer(self)
         self._timer.setInterval(45)
@@ -108,6 +109,11 @@ class PulsingMicOrb(QWidget):
             self._state = state
             self.update()
 
+    def set_mic_unavailable(self, unavailable: bool) -> None:
+        if self._mic_unavailable != unavailable:
+            self._mic_unavailable = unavailable
+            self.update()
+
     def _tick(self) -> None:
         speed = 0.16 if self._state == JarvisState.LISTENING else 0.08
         self._phase = (self._phase + speed) % (2 * math.pi)
@@ -123,7 +129,11 @@ class PulsingMicOrb(QWidget):
         base_r = 33.0
         pulse = (math.sin(self._phase) + 1.0) / 2.0  # 0.0 -> 1.0
 
-        if self._state in (JarvisState.MUTED, JarvisState.SLEEPING):
+        if self._mic_unavailable:
+            primary_color = QColor(243, 156, 18)
+            glow_alpha = 32
+            ring_r = base_r + 3.0
+        elif self._state in (JarvisState.MUTED, JarvisState.SLEEPING):
             primary_color = QColor(120, 120, 135)
             glow_alpha = 20
             ring_r = base_r + 2.0
@@ -193,6 +203,14 @@ class PulsingMicOrb(QWidget):
         # Vertical stand and base
         painter.drawLine(QPointF(cx, cy + 6.5), QPointF(cx, cy + 11.5))
         painter.drawLine(QPointF(cx - 5.0, cy + 11.5), QPointF(cx + 5.0, cy + 11.5))
+
+        if self._mic_unavailable:
+            slash_pen = QPen(QColor(243, 156, 18), 2.4)
+            slash_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(slash_pen)
+            painter.drawLine(
+                QPointF(cx - 12.0, cy + 12.0), QPointF(cx + 12.0, cy - 12.0)
+            )
 
 
 class StatusCardWidget(SimpleCardWidget):
@@ -421,9 +439,13 @@ class StatusCardWidget(SimpleCardWidget):
         self._refresh_mode_buttons(activation_mode, state)
 
         # State Colors handling
-        mic_unavailable = status == "Microfone indisponível"
+        mic_unavailable = status in (
+            "Microfone indisponível",
+            "Sem sinal do microfone",
+        )
+        self.mic_orb.set_mic_unavailable(mic_unavailable)
         if mic_unavailable:
-            state_text = "Microfone indisponível"
+            state_text = status
             color_key = "MIC_UNAVAILABLE"
         else:
             state_text = STATE_DISPLAY_NAMES_PT.get(state, state.name)

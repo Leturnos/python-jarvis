@@ -1,5 +1,8 @@
+import ctypes
+import ctypes.wintypes
 import glob
 import os
+import sys
 import time
 from typing import Any
 
@@ -38,6 +41,65 @@ def _clean_device_name(name: str) -> str:
         except Exception:
             pass
     return name.strip()
+
+
+class _WAVEINCAPSW(ctypes.Structure):
+    """Win32 WAVEINCAPSW struct for fast read-only live input device queries."""
+
+    _fields_ = [
+        ("wMid", ctypes.wintypes.WORD),
+        ("wPid", ctypes.wintypes.WORD),
+        ("vDriverVersion", ctypes.wintypes.UINT),
+        ("szPname", ctypes.wintypes.WCHAR * 32),
+        ("dwFormats", ctypes.wintypes.DWORD),
+        ("wChannels", ctypes.wintypes.WORD),
+        ("wReserved1", ctypes.wintypes.WORD),
+    ]
+
+
+def get_live_wavein_devices() -> tuple[str, ...]:
+    """Queries live Windows MME capture devices without re-initializing PortAudio.
+
+    Index 0 corresponds to the current Windows default recording device.
+    Returns an empty tuple on non-Windows platforms or if no capture devices exist.
+    """
+    if sys.platform != "win32":
+        return ()
+    try:
+        winmm = ctypes.windll.winmm
+        count = int(winmm.waveInGetNumDevs())
+        if count <= 0:
+            return ()
+        devices: list[str] = []
+        for i in range(count):
+            caps = _WAVEINCAPSW()
+            if winmm.waveInGetDevCapsW(i, ctypes.byref(caps), ctypes.sizeof(caps)) == 0:
+                name = _clean_device_name(str(caps.szPname))
+                if name:
+                    devices.append(name)
+        return tuple(devices)
+    except Exception:
+        return ()
+
+
+def get_active_input_device_name(
+    pa: Any, config: dict[str, Any] | None = None
+) -> str | None:
+    """Returns the cleaned name of the active/configured input device, or None."""
+    if pa is None:
+        return None
+    if config is None:
+        config = global_config
+    try:
+        device_index = config.get("voice_activation", {}).get("device_index")
+        if device_index is not None:
+            info = pa.get_device_info_by_index(int(device_index))
+        else:
+            info = pa.get_default_input_device_info()
+        name = _clean_device_name(str(info.get("name", "")))
+        return name or None
+    except Exception:
+        return None
 
 
 def get_input_devices() -> list[tuple[int, str]]:

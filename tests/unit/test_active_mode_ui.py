@@ -200,6 +200,20 @@ def test_status_card_displays_microphone_unavailable_visibly():
         }
     )
     assert card.state_label.text() == "Estado: Microfone indisponível"
+    assert card.mic_orb._mic_unavailable is True
+
+    card.update_from_snapshot(
+        {
+            "status": "Sem sinal do microfone",
+            "score": 0.0,
+            "volume": 0,
+            "mode": "push_to_talk",
+            "state": JarvisState.IDLE,
+        }
+    )
+    assert card.state_label.text() == "Estado: Sem sinal do microfone"
+    assert "#f39c12" in card.state_label.styleSheet()
+    assert card.mic_orb._mic_unavailable is True
 
     card.update_from_snapshot(
         {
@@ -211,3 +225,4 @@ def test_status_card_displays_microphone_unavailable_visibly():
         }
     )
     assert card.state_label.text() == "Estado: Pronto para Ouvir"
+    assert card.mic_orb._mic_unavailable is False

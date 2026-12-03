@@ -82,6 +82,7 @@ class JarvisController:
             pa=pa,
             stream=stream,
             stop_event=stop_event,
+            notifier=getattr(tray, "notifier", None),
         )
 
         # Activation Manager
@@ -187,8 +188,10 @@ class JarvisController:
                             self._was_speaking = False
                             self._reset_capture_windows()
 
-                        # Self-healing check using isolated AudioManager
-                        if self.audio_manager.check_dead_silence(rms, self.model):
+                        # Self-healing and dead-signal check using isolated AudioManager
+                        if self.audio_manager.check_dead_silence(
+                            rms, self.model, pcm=pcm
+                        ):
                             continue
 
                         # 3. Activation Gate Evaluation
@@ -529,6 +532,8 @@ class JarvisController:
         tts_busy = self._is_tts_busy()
         if tts_busy:
             self.ui.update(status="Respondendo...")
+        elif getattr(self.audio_manager, "is_signal_dead", False):
+            self.ui.update(status="Sem sinal do microfone")
         else:
             self.ui.update(
                 status="Pronto" if context.timestamp > self.cooldown else "Cooldown"
