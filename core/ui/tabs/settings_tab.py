@@ -196,6 +196,7 @@ class SettingsTab(QWidget):
     restart_requested = Signal()
     update_restart_requested = Signal(Path)
     update_checked = Signal(object)
+    update_check_failed = Signal(str)
     update_progress = Signal(int, int)
     update_extracting = Signal()
     update_download_finished = Signal(object)
@@ -1396,6 +1397,7 @@ class SettingsTab(QWidget):
         self._is_downloading_update: bool = False
 
         self.update_checked.connect(self._on_update_check_finished)
+        self.update_check_failed.connect(self._on_update_check_failed)
         self.update_progress.connect(self._on_update_progress)
         self.update_extracting.connect(self._on_update_extracting)
         self.update_download_finished.connect(self._on_download_finished)
@@ -2075,7 +2077,7 @@ class SettingsTab(QWidget):
                 self.pref_mgr.record_check()
             self.update_checked.emit(info)
         except Exception as e:
-            self.update_failed.emit(str(e))
+            self.update_check_failed.emit(str(e))
 
     def _check_updates_sync(self) -> None:
         """Synchronous check helper used in unit tests."""
@@ -2110,6 +2112,13 @@ class SettingsTab(QWidget):
             )
             self.apply_update_btn.setVisible(False)
             self.snooze_btn.setVisible(False)
+
+    def _on_update_check_failed(self, err_msg: str) -> None:
+        if self._is_downloading_update:
+            return
+        self.check_update_btn.setEnabled(True)
+        self.update_status_label.setText(f"Falha ao verificar atualizações: {err_msg}")
+        show_error("Erro ao verificar atualizações", err_msg, parent=self.window())
 
     def _on_snooze_clicked(self) -> None:
         self.pref_mgr.snooze(24.0)
