@@ -109,7 +109,7 @@ class ProjectInspectTool(BaseTool):
         elif act == "read_file":
             raw_limit = max_bytes if max_bytes is not None else self.default_max_bytes
             limit = min(max(1, raw_limit), self.default_max_bytes * 5)
-            return self._read_file(file_path, limit)
+            return self._read_file(file_path, limit, workspace)
         else:
             return {
                 "success": False,
@@ -156,6 +156,8 @@ class ProjectInspectTool(BaseTool):
                     continue
                 if self._is_protected_file(entry):
                     continue
+                if entry.is_symlink() and not self.guard.is_safe_path(entry):
+                    continue
                 if len(lines) >= max_items:
                     lines.append(
                         f"{prefix}... [Limite de {max_items} itens atingido] ..."
@@ -182,7 +184,9 @@ class ProjectInspectTool(BaseTool):
             "total_items": len(lines),
         }
 
-    def _read_file(self, file_path: str, max_bytes: int) -> dict[str, Any]:
+    def _read_file(
+        self, file_path: str, max_bytes: int, workspace: str = "."
+    ) -> dict[str, Any]:
         if not file_path:
             return {
                 "success": False,
@@ -191,7 +195,10 @@ class ProjectInspectTool(BaseTool):
             }
 
         try:
-            resolved_path = self.guard.validate_path(file_path)
+            base_dir = None
+            if not Path(file_path).is_absolute():
+                base_dir = self.guard.validate_path(workspace)
+            resolved_path = self.guard.validate_path(file_path, base_dir=base_dir)
         except SecurityError as e:
             return {"success": False, "action": "read_file", "error": str(e)}
 

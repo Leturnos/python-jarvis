@@ -66,3 +66,43 @@ def test_path_guard_defaults_to_project_root_when_empty():
     allowed = guard.get_allowed_workspaces()
     assert len(allowed) >= 1
     assert get_app_root().resolve() in allowed
+
+
+def test_path_guard_relative_workspace_anchors_to_app_root_not_cwd(
+    tmp_path, monkeypatch
+):
+    fake_root, fake_cwd = tmp_path / "jarvis_root", tmp_path / "System32"
+    fake_root.mkdir()
+    fake_cwd.mkdir()
+    monkeypatch.setattr("core.security.path_guard.get_app_root", lambda: fake_root)
+    monkeypatch.chdir(fake_cwd)
+    guard = PathGuard(allowed_workspaces=["."])
+    assert guard.get_allowed_workspaces() == [fake_root.resolve()]
+    assert guard.is_safe_path(fake_cwd / "hosts") is False
+    assert guard.is_safe_path("README.md") is True
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "CON",
+        "nul.txt",
+        "sub/PRN",
+        "readme.md:Zone.Identifier",
+        "a\x00b.txt",
+        "C:rel.txt",
+    ],
+)
+def test_path_guard_rejects_windows_reserved_ads_null_and_drive_relative(
+    tmp_path, bad_path
+):
+    guard = PathGuard(allowed_workspaces=[str(tmp_path)])
+    with pytest.raises(SecurityError):
+        guard.validate_path(bad_path, base_dir=tmp_path)
+
+
+def test_path_guard_does_not_expand_env_vars_in_untrusted_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("SECRET_TOKEN_TEST", "topsecret_val")
+    guard = PathGuard(allowed_workspaces=[str(tmp_path)])
+    validated = guard.validate_path("%SECRET_TOKEN_TEST%", base_dir=tmp_path)
+    assert "topsecret_val" not in str(validated)

@@ -301,7 +301,10 @@ class WindowManager:
         focus_timeout = t_out.get("focus", 3.0)
         focus_retries = t_out.get("focus_retries", 3)
 
-        expanded_target = os.path.expandvars(target)
+        # URLs/URIs must never expand env vars (prevents secret exfiltration).
+        expanded_target = (
+            target if is_uri_or_url(target) else os.path.expandvars(target)
+        )
         if expanded_target.lower() == "calc:":
             expanded_target = "calc.exe"
         if expanded_target.lower() in ("calc", "calc.exe") and not window_title_pattern:

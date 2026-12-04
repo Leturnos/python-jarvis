@@ -203,3 +203,14 @@ def test_wait_for_window_matches_executable_name_fallback(
     assert win is not None
     assert win.hwnd == 303
     assert win.executable == "notepad.exe"
+
+
+def test_open_and_stabilize_app_does_not_expand_env_vars_in_http_url(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-leak-test")
+    started = []
+    monkeypatch.setattr(
+        "os.startfile", lambda target: started.append(target), raising=False
+    )
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    WindowManager().open_and_stabilize_app("https://example.com/?k=${OPENAI_API_KEY}")
+    assert started == ["https://example.com/?k=${OPENAI_API_KEY}"]
