@@ -6,6 +6,7 @@ orchestrating the execution of both static (wakeword-based) and dynamic
 """
 
 import json
+import threading
 from typing import Any
 
 from core.ai.command_resolver import CommandResolver
@@ -79,7 +80,7 @@ class ActionDispatcher:
         self.last_plan: ExecutionPlan | None = None
         self._active_tool_replay: dict[str, Any] | None = None
         self._skip_tts_for_current_dynamic = False
-        self._executing_authorized_plan = False
+        self._auth_exec_state = threading.local()
         self._callbacks_bound = False
         self._bind_tool_callbacks()
 
@@ -235,12 +236,20 @@ class ActionDispatcher:
                 state_manager.set_state(JarvisState.IDLE)
                 return False
 
-        # 3. Execute
-        self._executing_authorized_plan = True
+        # 3. Execute (thread-local flag prevents cross-thread authorization leakage)
+        auth_state = getattr(self, "_auth_exec_state", None)
+        prev_authorized = (
+            bool(getattr(auth_state, "executing_authorized_plan", False))
+            if auth_state is not None
+            else False
+        )
+        if auth_state is not None:
+            auth_state.executing_authorized_plan = True
         try:
             return bool(self.execute_plan(plan))
         finally:
-            self._executing_authorized_plan = False
+            if auth_state is not None:
+                auth_state.executing_authorized_plan = prev_authorized
 
     def _confirm_dry_run(self, plan: ExecutionPlan) -> bool:
         """Requests user confirmation for the execution plan."""
@@ -297,10 +306,13 @@ class ActionDispatcher:
                 )
 
                 exec_step = step
-                if (
-                    getattr(self, "_executing_authorized_plan", False)
-                    and step.type == StepType.TOOL
-                ):
+                auth_state = getattr(self, "_auth_exec_state", None)
+                is_authorized_plan = bool(
+                    getattr(auth_state, "executing_authorized_plan", False)
+                    if auth_state is not None
+                    else False
+                )
+                if is_authorized_plan and step.type == StepType.TOOL:
                     t_name = str(step.payload.get("tool_name") or "").strip().lower()
                     t_params = step.payload.get("parameters")
                     if (

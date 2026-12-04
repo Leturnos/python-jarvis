@@ -12,6 +12,20 @@ class PromptGuard:
 
     _RISK_LEVELS = ("safe", "low", "medium", "high", "dangerous", "blocked")
     _RISK_RANK = {level: idx for idx, level in enumerate(_RISK_LEVELS)}
+    _KNOWN_STEP_TYPES = frozenset(
+        {
+            "command",
+            "open_app",
+            "write",
+            "navigate",
+            "wait",
+            "hotkey",
+            "type_and_enter",
+            "focus_window",
+            "spotify_click_play",
+            "tool",
+        }
+    )
     _OS_EXECUTING_STEP_TYPES = frozenset(
         {"command", "write", "type_and_enter", "navigate"}
     )
@@ -173,7 +187,16 @@ class PromptGuard:
                 payload_dict: dict[str, Any] = (
                     raw_payload if isinstance(raw_payload, dict) else {}
                 )
-                step_type = str(step.get("type") or "").strip().lower()
+                raw_step_type = step.get("type")
+                step_type = str(raw_step_type or "").strip().lower()
+                is_known_canonical_type = (
+                    isinstance(raw_step_type, str)
+                    and raw_step_type == step_type
+                    and step_type in cls._KNOWN_STEP_TYPES
+                )
+                effective_step_type = (
+                    step_type if is_known_canonical_type else "command"
+                )
                 cmd = str(
                     step.get("command")
                     if step.get("command") is not None
@@ -212,21 +235,25 @@ class PromptGuard:
                     else "safe"
                 )
 
-                if step_type in cls._OS_EXECUTING_STEP_TYPES:
+                # ExecutionStep.from_dict defaults unknown/non-canonical types to COMMAND;
+                # fail closed to 'high' so unknown types cannot auto-execute as 'safe'.
+                if not is_known_canonical_type:
+                    step_risk = cls._max_risk(step_risk, "high")
+                elif effective_step_type in cls._OS_EXECUTING_STEP_TYPES:
                     step_risk = cls._max_risk(step_risk, "medium")
 
                 non_target_texts = [cmd, text_val, *param_strings]
                 is_destructive = any(
                     cls._is_destructive_text(
-                        txt, allow_bare_shutdown=(step_type == "tool")
+                        txt, allow_bare_shutdown=(effective_step_type == "tool")
                     )
                     for txt in non_target_texts
                 ) or (
-                    step_type != "open_app"
+                    effective_step_type != "open_app"
                     and cls._is_destructive_text(target, allow_bare_shutdown=False)
                 )
                 is_destructive_system = cls._targets_system_destructively(
-                    step_type, [cmd, target, text_val, *param_strings]
+                    effective_step_type, [cmd, target, text_val, *param_strings]
                 )
 
                 if is_destructive or is_destructive_system:

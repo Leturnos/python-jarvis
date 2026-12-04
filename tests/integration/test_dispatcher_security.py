@@ -448,3 +448,144 @@ def test_handle_plan_preserves_window_state_through_prompt_guard(dispatcher):
     assert dispatcher.handle_plan(plan) is True
     executed_step = dispatcher.step_executor.execute_step.call_args.args[0]
     assert executed_step.payload.get("window_state") == "snap_left"
+
+
+def test_handle_plan_git_commit_end_to_end_when_dry_run_disabled(dispatcher):
+    dispatcher.config = {"dry_run": {"enabled": False}}
+    plan = ExecutionPlan(
+        intent="git_commit",
+        explanation="Realizar commit",
+        steps=[
+            ExecutionStep(
+                type=StepType.TOOL,
+                payload={
+                    "tool_name": "git",
+                    "parameters": {
+                        "action": "commit",
+                        "workspace": ".",
+                        "message": "feat: end-to-end",
+                        "authorized": True,
+                    },
+                },
+                step_risk=RiskLevel.MEDIUM,
+                description="Commitar alterações",
+            )
+        ],
+        global_risk=RiskLevel.MEDIUM,
+    )
+
+    dispatcher._confirm_dry_run = MagicMock(return_value=True)
+    dispatcher.step_executor.execute_step = MagicMock(return_value=True)
+
+    with patch("core.execution.dispatcher.history_manager.log_execution") as mock_log:
+        result = dispatcher.handle_plan(plan)
+
+    assert result is True
+    dispatcher._confirm_dry_run.assert_called_once()
+    executed_step = dispatcher.step_executor.execute_step.call_args.args[0]
+    assert executed_step.payload["parameters"]["authorized"] is True
+    logged_action_json = mock_log.call_args.kwargs["action_json"]
+    assert '"authorized"' not in logged_action_json
+
+
+def test_execute_plan_authorized_flag_is_isolated_per_thread(dispatcher):
+    import threading
+
+    dispatcher.config = {"dry_run": {"enabled": False}}
+    dispatcher._confirm_dry_run = MagicMock(return_value=True)
+
+    thread_a_entered = threading.Event()
+    allow_thread_a_continue = threading.Event()
+    thread_b_steps: list[ExecutionStep] = []
+    thread_a_steps: list[ExecutionStep] = []
+
+    def step_exec_side_effect(step: ExecutionStep) -> bool:
+        if step.type == StepType.WAIT:
+            thread_a_entered.set()
+            assert allow_thread_a_continue.wait(timeout=3.0)
+            return True
+        if threading.current_thread().name == "thread_b":
+            thread_b_steps.append(step)
+        else:
+            thread_a_steps.append(step)
+        return True
+
+    dispatcher.step_executor.execute_step = MagicMock(side_effect=step_exec_side_effect)
+
+    plan_a = ExecutionPlan(
+        intent="git_commit",
+        explanation="Commit A",
+        steps=[
+            ExecutionStep(type=StepType.WAIT, payload={"duration": 0.01}),
+            ExecutionStep(
+                type=StepType.TOOL,
+                payload={
+                    "tool_name": "git",
+                    "parameters": {
+                        "action": "commit",
+                        "workspace": ".",
+                        "message": "feat: from thread A",
+                    },
+                },
+                step_risk=RiskLevel.MEDIUM,
+            ),
+        ],
+        global_risk=RiskLevel.MEDIUM,
+    )
+    direct_plan_b = ExecutionPlan(
+        intent="git_commit",
+        explanation="Direct unauthorized commit B",
+        steps=[
+            ExecutionStep(
+                type=StepType.TOOL,
+                payload={
+                    "tool_name": "git",
+                    "parameters": {
+                        "action": "commit",
+                        "workspace": ".",
+                        "message": "feat: direct B",
+                    },
+                },
+                step_risk=RiskLevel.MEDIUM,
+            )
+        ],
+        global_risk=RiskLevel.MEDIUM,
+    )
+    safe_plan_b = ExecutionPlan(
+        intent="open_safe",
+        explanation="Safe B",
+        steps=[
+            ExecutionStep(
+                type=StepType.OPEN_APP,
+                payload={"target": "Spotify"},
+                step_risk=RiskLevel.SAFE,
+            )
+        ],
+        global_risk=RiskLevel.SAFE,
+    )
+
+    results: dict[str, bool] = {}
+
+    def run_a() -> None:
+        with patch("core.execution.dispatcher.history_manager.log_execution"):
+            results["a"] = dispatcher.handle_plan(plan_a)
+
+    def run_b() -> None:
+        assert thread_a_entered.wait(timeout=3.0)
+        with patch("core.execution.dispatcher.history_manager.log_execution"):
+            results["b_direct"] = dispatcher.execute_plan(direct_plan_b)
+            results["b_safe"] = dispatcher.handle_plan(safe_plan_b)
+        allow_thread_a_continue.set()
+
+    t_a = threading.Thread(target=run_a, name="thread_a")
+    t_b = threading.Thread(target=run_b, name="thread_b")
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=5.0)
+    t_b.join(timeout=5.0)
+
+    assert results == {"a": True, "b_direct": True, "b_safe": True}
+    assert len(thread_b_steps) == 2
+    assert "authorized" not in thread_b_steps[0].payload["parameters"]
+    assert len(thread_a_steps) == 1
+    assert thread_a_steps[0].payload["parameters"].get("authorized") is True

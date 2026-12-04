@@ -367,3 +367,21 @@ def test_sanitize_output_handles_null_steps_and_unknown_risk_fails_closed():
     sanitized_unknown = PromptGuard.sanitize_output(unknown_risk_plan)
     assert sanitized_unknown["global_risk"] == "high"
     assert sanitized_unknown["steps"][0]["step_risk"] == "high"
+
+
+@pytest.mark.parametrize("unknown_type", ["shell", "OPEN_APP", "run_command", None])
+def test_sanitize_output_unknown_step_type_fails_closed_to_high(unknown_type):
+    plan = {
+        "global_risk": "safe",
+        "steps": [
+            {
+                "type": unknown_type,
+                "command": "whoami",
+                "target": "C:\\Windows\\System32\\cmd.exe",
+                "step_risk": "safe",
+            }
+        ],
+    }
+    sanitized = PromptGuard.sanitize_output(plan)
+    assert sanitized["steps"][0]["step_risk"] == "high"
+    assert sanitized["global_risk"] == "high"
