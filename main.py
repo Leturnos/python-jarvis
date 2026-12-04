@@ -143,6 +143,32 @@ def run_controller_loop(
             app_controller.quit_app()
 
 
+def _resolve_startup_api_key(active_provider: str) -> bool:
+    """Ensures an API key exists in Keyring (migrating from .env only when missing).
+
+    Returns True when Jarvis should start in onboarding mode.
+    """
+    key_name = f"{active_provider.upper()}_API_KEY"
+    api_key = KeyringManager.get_secret("python-jarvis", key_name)
+    env_path = get_app_root() / ".env"
+    env_vals = dotenv_values(env_path)
+    env_key = env_vals.get(key_name)
+
+    if not api_key and env_key:
+        logger.info(f"Migrating {key_name} from local .env to secure Keyring.")
+        if KeyringManager.set_secret("python-jarvis", key_name, env_key):
+            logger.info(
+                f"Security tip: You can now remove {key_name} from your .env file."
+            )
+        return False
+    if not api_key and not env_key:
+        logger.warning(
+            f"{key_name} not found in Keyring or local .env. Starting Jarvis in onboarding mode."
+        )
+        return True
+    return False
+
+
 def main() -> None:
     # Anchor working directory to application root immediately on bootstrap
     os.chdir(get_app_root())
@@ -166,23 +192,7 @@ def main() -> None:
     # Transparent migration of the active LLM provider API key to Keyring on startup
     llm_config = config.get("llm", {})
     active_provider = llm_config.get("active_provider", "gemini")
-    key_name = f"{active_provider.upper()}_API_KEY"
-
-    api_key = KeyringManager.get_secret("python-jarvis", key_name)
-    env_path = get_app_root() / ".env"
-    env_vals = dotenv_values(env_path)
-    env_key = env_vals.get(key_name)
-
-    onboarding_mode = False
-    if env_key and (not api_key or env_key != api_key):
-        logger.info(f"Migrating {key_name} from local .env to secure Keyring.")
-        KeyringManager.set_secret("python-jarvis", key_name, env_key)
-        logger.info(f"Security tip: You can now remove {key_name} from your .env file.")
-    elif not api_key and not env_key:
-        logger.warning(
-            f"{key_name} not found in Keyring or local .env. Starting Jarvis in onboarding mode."
-        )
-        onboarding_mode = True
+    onboarding_mode = _resolve_startup_api_key(active_provider)
 
     mutex_name = r"Global\JarvisAI_SingleInstance_Mutex"
     is_restarting = "--restart" in sys.argv

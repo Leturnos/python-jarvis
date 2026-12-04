@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import threading
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
@@ -18,6 +19,8 @@ class SQLiteBase:
         else:
             p = Path(db_path)
             self.db_path = str(p if p.is_absolute() else get_app_root() / p)
+        self._wal_configured = False
+        self._wal_lock = threading.Lock()
         self._ensure_dir()
 
     def _ensure_dir(self) -> None:
@@ -36,14 +39,22 @@ class SQLiteBase:
 
     @contextmanager
     def connection(self) -> Generator[sqlite3.Connection]:
-        """Context manager to yield a safe SQLite connection, executing WAL mode and autocommitting modifications."""
+        """Context manager to yield a safe SQLite connection, executing WAL mode once and autocommitting."""
         conn = None
         try:
             # 5-second timeout to mitigate 'database is locked' errors during concurrent writes
             conn = sqlite3.connect(self.db_path, timeout=5.0)
+            conn.execute("PRAGMA busy_timeout=5000;")
 
-            # Enable WAL (Write-Ahead Logging) journal mode for improved read/write concurrency
-            conn.execute("PRAGMA journal_mode=WAL;")
+            is_memory = self.db_path == ":memory:" or self.db_path.startswith(
+                "file::memory:"
+            )
+            if not is_memory and not self._wal_configured:
+                with self._wal_lock:
+                    if not self._wal_configured:
+                        # Enable WAL once per DB instance for improved read/write concurrency
+                        conn.execute("PRAGMA journal_mode=WAL;")
+                        self._wal_configured = True
 
             yield conn
             conn.commit()

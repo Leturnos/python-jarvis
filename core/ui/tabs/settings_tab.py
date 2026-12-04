@@ -1986,7 +1986,13 @@ class SettingsTab(QWidget):
             )
             return
         secret_name = f"{prov.upper()}_API_KEY"
-        KeyringManager.set_secret("python-jarvis", secret_name, key_val)
+        if not KeyringManager.set_secret("python-jarvis", secret_name, key_val):
+            show_error(
+                "Erro ao salvar chave",
+                f"Não foi possível salvar a chave de {prov_label} no Keyring do sistema.",
+                parent=self.window(),
+            )
+            return
         self.api_key_input.clear()
         show_success(
             "Chave salva",

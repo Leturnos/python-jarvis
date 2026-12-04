@@ -66,23 +66,30 @@ def get_user_data_dir() -> Path:
 
 def _migrate_legacy_data(legacy_dir: Path, target_dir: Path) -> None:
     """Safely copies legacy database and state files without overwriting existing target files."""
-    migration_targets = [
-        "history.db",
-        "history.db-wal",
-        "history.db-shm",
-        "llm_cache.db",
-        "llm_cache.db-wal",
-        "llm_cache.db-shm",
-        ".first_run_completed",
-    ]
-    for filename in migration_targets:
-        source_file = legacy_dir / filename
-        target_file = target_dir / filename
-        if source_file.exists() and not target_file.exists():
+    for db_name in ("history.db", "llm_cache.db"):
+        source_db = legacy_dir / db_name
+        target_db = target_dir / db_name
+        if source_db.exists() and not target_db.exists():
             try:
-                shutil.copy2(source_file, target_file)
+                shutil.copy2(source_db, target_db)
             except OSError:
-                pass
+                continue
+            for suffix in ("-wal", "-shm"):
+                source_sidecar = legacy_dir / f"{db_name}{suffix}"
+                target_sidecar = target_dir / f"{db_name}{suffix}"
+                if source_sidecar.exists() and not target_sidecar.exists():
+                    try:
+                        shutil.copy2(source_sidecar, target_sidecar)
+                    except OSError:
+                        pass
+
+    marker_src = legacy_dir / ".first_run_completed"
+    marker_dst = target_dir / ".first_run_completed"
+    if marker_src.exists() and not marker_dst.exists():
+        try:
+            shutil.copy2(marker_src, marker_dst)
+        except OSError:
+            pass
 
 
 def get_user_config_path(app_root: Path | None = None) -> Path:

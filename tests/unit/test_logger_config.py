@@ -115,3 +115,52 @@ def test_setup_logger_uses_get_app_root_for_default_dir(tmp_path):
         assert os.path.dirname(normalized_path) == str(expected_log_dir)
         assert os.path.basename(normalized_path) == "jarvis.log"
         assert expected_log_dir.exists()
+
+
+def test_setup_logger_skips_stream_handler_when_stderr_is_none(tmp_path, monkeypatch):
+    monkeypatch.setattr("sys.stderr", None)
+    jarvis_logger = setup_logger(log_dir=str(tmp_path))
+
+    stream_handlers = [
+        h for h in jarvis_logger.handlers if type(h) is logging.StreamHandler
+    ]
+    assert stream_handlers == []
+    jarvis_logger.info("log without stderr should not fail")
+
+
+def test_setup_logger_handles_mkdir_oserror_gracefully(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    def failing_mkdir(self, *args, **kwargs):
+        raise OSError("read-only filesystem")
+
+    monkeypatch.setattr(Path, "mkdir", failing_mkdir)
+    jarvis_logger = setup_logger(log_dir=str(tmp_path / "readonly_logs"))
+    assert jarvis_logger.name == "Jarvis"
+    jarvis_logger.info("still logs without crashing")
+
+
+def test_setup_logger_unwritable_file_degrades_once_without_delay_spam(
+    tmp_path, monkeypatch, capsys
+):
+    def failing_rfh(*args, **kwargs):
+        # Verify delay=True is NOT used (either omitted or False)
+        assert kwargs.get("delay", False) is False
+        raise PermissionError("Access denied")
+
+    monkeypatch.setattr("core.infra.logger_config.RotatingFileHandler", failing_rfh)
+    jarvis_logger = setup_logger(log_dir=str(tmp_path))
+
+    rotating_handlers = [
+        h for h in jarvis_logger.handlers if isinstance(h, RotatingFileHandler)
+    ]
+    assert rotating_handlers == []
+
+    # Warning should have been emitted to StreamHandler (attached before file setup)
+    captured = capsys.readouterr()
+    assert "Could not open log file handler" in captured.err
+
+    # Subsequent emits must not raise or trigger handleError
+    with patch("logging.Handler.handleError") as mock_handle_err:
+        jarvis_logger.info("subsequent log line")
+        mock_handle_err.assert_not_called()

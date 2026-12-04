@@ -1,5 +1,6 @@
 import logging
 import os
+import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -23,7 +24,11 @@ def setup_logger(log_dir: str | None = None) -> logging.Logger:
     else:
         resolved_log_dir = Path(log_dir)
 
-    resolved_log_dir.mkdir(parents=True, exist_ok=True)
+    dir_error: OSError | None = None
+    try:
+        resolved_log_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        dir_error = e
     log_path = resolved_log_dir / "jarvis.log"
 
     # Logging levels configuration via env var with default fallback to INFO
@@ -40,26 +45,32 @@ def setup_logger(log_dir: str | None = None) -> logging.Logger:
         jarvis_logger.removeHandler(h)
         h.close()
 
-    # Create rotating file handler
-    try:
-        rotating_handler = RotatingFileHandler(
-            log_path,
-            maxBytes=5_000_000,  # 5 MB
-            backupCount=3,
-            encoding="utf-8",
-            delay=True,
+    # Attach stream handler first (only when stderr exists) so file setup warnings surface
+    if sys.stderr is not None:
+        stream_handler = logging.StreamHandler(sys.stderr)
+        stream_handler.setFormatter(formatter)
+        jarvis_logger.addHandler(stream_handler)
+
+    if dir_error is not None:
+        jarvis_logger.warning(
+            f"Could not create log directory ({resolved_log_dir}): {dir_error}"
         )
-        rotating_handler.setFormatter(formatter)
-        jarvis_logger.addHandler(rotating_handler)
-    except (OSError, PermissionError) as e:
-        jarvis_logger.warning(f"Could not open log file handler ({log_path}): {e}")
+    else:
+        # Open rotating file handler eagerly (no delay=True) so unwritable log files fail once
+        try:
+            rotating_handler = RotatingFileHandler(
+                log_path,
+                maxBytes=5_000_000,  # 5 MB
+                backupCount=3,
+                encoding="utf-8",
+            )
+            rotating_handler.setFormatter(formatter)
+            jarvis_logger.addHandler(rotating_handler)
+        except OSError as e:
+            jarvis_logger.warning(f"Could not open log file handler ({log_path}): {e}")
 
-    # Create stream handler
-    stream_handler = logging.StreamHandler()
-    stream_handler.setFormatter(formatter)
-
-    # Add stream handler
-    jarvis_logger.addHandler(stream_handler)
+    if not jarvis_logger.handlers:
+        jarvis_logger.addHandler(logging.NullHandler())
 
     # Legacy migration: clean old log file in project root if it exists
     # ONLY perform migration when log_dir is None (production path)

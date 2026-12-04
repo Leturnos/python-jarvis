@@ -187,3 +187,38 @@ def test_run_controller_loop_calls_quit_app_on_unexpected_crash():
 
     controller.start.assert_called_once()
     app_controller.quit_app.assert_called_once()
+
+
+def test_resolve_startup_api_key_does_not_overwrite_keyring_with_stale_env(
+    tmp_path, monkeypatch
+):
+    from main import _resolve_startup_api_key
+
+    (tmp_path / ".env").write_text("GEMINI_API_KEY=stale_env_key\n", encoding="utf-8")
+    monkeypatch.setattr("main.get_app_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        "main.KeyringManager.get_secret",
+        staticmethod(lambda _s, _u: "fresh_keyring_key"),
+    )
+    set_mock = MagicMock(return_value=True)
+    monkeypatch.setattr("main.KeyringManager.set_secret", set_mock)
+
+    onboarding = _resolve_startup_api_key("gemini")
+    assert onboarding is False
+    set_mock.assert_not_called()
+
+
+def test_resolve_startup_api_key_migrates_env_when_keyring_empty(tmp_path, monkeypatch):
+    from main import _resolve_startup_api_key
+
+    (tmp_path / ".env").write_text("GEMINI_API_KEY=env_key_123\n", encoding="utf-8")
+    monkeypatch.setattr("main.get_app_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        "main.KeyringManager.get_secret", staticmethod(lambda _s, _u: None)
+    )
+    set_mock = MagicMock(return_value=True)
+    monkeypatch.setattr("main.KeyringManager.set_secret", set_mock)
+
+    onboarding = _resolve_startup_api_key("gemini")
+    assert onboarding is False
+    set_mock.assert_called_once_with("python-jarvis", "GEMINI_API_KEY", "env_key_123")

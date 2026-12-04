@@ -16,12 +16,14 @@ class KeyringManager:
             return None
 
     @staticmethod
-    def set_secret(service: str, username: str, secret: str) -> None:
+    def set_secret(service: str, username: str, secret: str) -> bool:
         """Saves a secret to the OS keyring."""
         try:
             keyring.set_password(service, username, secret)
+            return True
         except Exception as e:
             logger.error(f"Error saving secret to keyring: {e}")
+            return False
 
     @staticmethod
     def delete_secret(service: str, username: str) -> None:
@@ -49,15 +51,15 @@ class KeyringManager:
 
         key: str | None = None
 
-        # Update Keyring if .env key is different or new
-        if env_key and (not keyring_key or env_key != keyring_key):
-            logger.info(
-                f"Migrating/updating {key_name} from local .env to secure Keyring."
-            )
+        # Prefer existing Keyring secret; migrate from local .env only when Keyring has none
+        if keyring_key:
+            key = keyring_key
+        elif env_key:
+            logger.info(f"Migrating {key_name} from local .env to secure Keyring.")
             KeyringManager.set_secret("python-jarvis", key_name, env_key)
             key = env_key
         else:
-            key = keyring_key if keyring_key else env_key
+            key = None
 
         if not key:
             logger.error(

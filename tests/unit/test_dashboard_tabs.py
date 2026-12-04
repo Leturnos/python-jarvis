@@ -118,6 +118,39 @@ def test_settings_tab_save_key_to_keyring(mock_set_secret, mock_success):
     )
 
 
+@patch("core.ai.llm_agent.llm_agent.reinit_provider")
+@patch("core.ui.tabs.settings_tab.show_error")
+@patch("core.ui.tabs.settings_tab.show_success")
+@patch(
+    "core.ui.tabs.settings_tab.KeyringManager.set_secret",
+    return_value=False,
+)
+def test_settings_tab_save_key_failure_preserves_input_and_shows_error(
+    mock_set_secret, mock_success, mock_error, mock_reinit
+):
+    _ = QApplication.instance() or QApplication([])
+    ui_adapter = MagicMock()
+    ui_adapter.wakeword_name = "Hey Jarvis"
+    ui_adapter.visual_state_updated.connect = MagicMock()
+
+    window = MainWindow(ui_adapter)
+    tab = window.settings_tab
+    tab.provider_combo.setCurrentIndex(tab.providers.index("gemini"))
+    tab.api_key_input.setText("test-key-12345")
+    tab.save_key_btn.click()
+
+    mock_set_secret.assert_called_once_with(
+        "python-jarvis",
+        "GEMINI_API_KEY",
+        "test-key-12345",
+    )
+    assert tab.api_key_input.text() == "test-key-12345"
+    mock_success.assert_not_called()
+    mock_error.assert_called_once()
+    assert mock_error.call_args.kwargs.get("parent") == window
+    mock_reinit.assert_not_called()
+
+
 @patch("core.ui.tabs.settings_tab.show_warning")
 @patch("core.ui.tabs.settings_tab.KeyringManager.set_secret")
 def test_settings_tab_save_key_empty(mock_set_secret, mock_warning):
