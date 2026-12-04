@@ -8,14 +8,11 @@ is made available to the TTS engine.
 import hashlib
 import json
 import os
-import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
-
-import certifi
 
 from core.audio.voice_catalog import (
     MODEL_ASSETS,
@@ -23,6 +20,7 @@ from core.audio.voice_catalog import (
     get_voice_preset,
 )
 from core.infra.logger_config import logger
+from core.infra.network import build_validated_https_opener, parse_content_length
 from core.shared.errors import SecurityError
 from core.shared.paths import get_app_version, get_user_data_dir
 
@@ -65,6 +63,16 @@ class VoiceManager:
             clean_host == domain or clean_host.endswith(f".{domain}")
             for domain in ALLOWED_VOICE_DOMAINS
         )
+
+    @classmethod
+    def is_allowed_download_url(cls, url: str) -> bool:
+        """Returns True if url is HTTPS and points to an allowlisted Hugging Face / CDN host."""
+        if not url or not isinstance(url, str):
+            return False
+        parsed = urllib.parse.urlparse(url.strip())
+        if parsed.scheme.lower() != "https":
+            return False
+        return cls.is_allowed_voice_host(parsed.hostname or "")
 
     @classmethod
     def validate_download_url(cls, url: str) -> None:
@@ -220,12 +228,21 @@ class VoiceManager:
         audio_block = parsed.get("audio")
         phoneme_map = parsed.get("phoneme_id_map")
         inference_block = parsed.get("inference")
+        sample_rate = (
+            audio_block.get("sample_rate") if isinstance(audio_block, dict) else None
+        )
+        has_invalid_espeak = "espeak" in parsed and not isinstance(
+            parsed["espeak"], dict
+        )
 
         if (
             not isinstance(audio_block, dict)
-            or not isinstance(audio_block.get("sample_rate"), int)
+            or isinstance(sample_rate, bool)
+            or not isinstance(sample_rate, int)
+            or sample_rate <= 0
             or not isinstance(phoneme_map, dict)
             or (inference_block is not None and not isinstance(inference_block, dict))
+            or has_invalid_espeak
         ):
             raise SecurityError(
                 f"Schema validation failed for voice config {asset.json_filename}"
@@ -237,13 +254,10 @@ class VoiceManager:
         inf_dict.setdefault("length_scale", 1.0)
         inf_dict.setdefault("noise_scale", 0.667)
         inf_dict.setdefault("noise_w", 0.8)
-        try:
-            json_path.write_text(
-                json.dumps(parsed, ensure_ascii=True, indent=2),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
+        json_path.write_text(
+            json.dumps(parsed, ensure_ascii=True, indent=2),
+            encoding="utf-8",
+        )
 
     def is_asset_installed(self, asset: VoiceModelAsset) -> bool:
         """Checks whether both .onnx and .onnx.json exist locally with valid sizes."""
@@ -296,7 +310,7 @@ class VoiceManager:
         """Streams a file over verified HTTPS to a temporary .part file with size enforcement."""
         self.validate_download_url(url)
         temp_path = dest_path.with_suffix(dest_path.suffix + ".part")
-        ssl_context = ssl.create_default_context(cafile=certifi.where())
+        opener = build_validated_https_opener(self.is_allowed_download_url)
         req = urllib.request.Request(
             url,
             headers={"User-Agent": f"Jarvis-Voice-Downloader/{get_app_version()}"},
@@ -304,16 +318,14 @@ class VoiceManager:
 
         try:
             with (
-                urllib.request.urlopen(
-                    req, timeout=timeout, context=ssl_context
-                ) as resp,
+                opener.open(req, timeout=timeout) as resp,
                 open(temp_path, "wb") as out_file,
             ):
                 final_url = resp.geturl()
                 if final_url:
                     self.validate_download_url(final_url)
 
-                total_size = int(resp.headers.get("Content-Length", 0))
+                total_size = parse_content_length(resp.headers)
                 if total_size > max_bytes:
                     raise SecurityError(
                         f"Remote Content-Length ({total_size}) exceeds safety limit ({max_bytes})"
@@ -387,8 +399,10 @@ class VoiceManager:
             )
             self.verify_onnx_file(onnx_part, asset)
 
-            os.replace(json_part, json_dest)
+            # Replace .onnx before .onnx.json so a Windows ONNX file lock never leaves
+            # a new .onnx.json paired with an old .onnx model.
             os.replace(onnx_part, onnx_dest)
+            os.replace(json_part, json_dest)
             logger.info(f"Voice model '{asset.model_key}' verified and installed.")
             return onnx_dest, json_dest
         except Exception:

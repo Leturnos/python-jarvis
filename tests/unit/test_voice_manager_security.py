@@ -1,6 +1,8 @@
 import hashlib
 import json
+import os
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -152,3 +154,130 @@ def test_cleanup_unused_voices_preserves_only_active_voice(tmp_path: Path):
     assert removed_count_2 == 1
     assert not (tmp_path / jarvis_asset.onnx_filename).exists()
     assert mgr.is_voice_installed("sapi5_default") is True
+
+
+def test_verify_json_file_rejects_bool_nonpositive_sample_rate_and_invalid_espeak(
+    tmp_path: Path,
+):
+    asset = VoiceModelAsset(
+        model_key="test",
+        onnx_filename="test.onnx",
+        json_filename="test.onnx.json",
+        onnx_url="https://huggingface.co/test.onnx",
+        json_url="https://huggingface.co/test.onnx.json",
+        approx_size_mb=1.2,
+    )
+
+    bad_payloads = [
+        {"audio": {"sample_rate": True}, "phoneme_id_map": {"a": [1]}},
+        {"audio": {"sample_rate": 0}, "phoneme_id_map": {"a": [1]}},
+        {"audio": {"sample_rate": -22050}, "phoneme_id_map": {"a": [1]}},
+        {
+            "audio": {"sample_rate": 22050},
+            "phoneme_id_map": {"a": [1]},
+            "espeak": "pt-br",
+        },
+        {
+            "audio": {"sample_rate": 22050},
+            "phoneme_id_map": {"a": [1]},
+            "espeak": None,
+        },
+    ]
+
+    for idx, payload in enumerate(bad_payloads):
+        p = tmp_path / f"bad_{idx}.onnx.json"
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(SecurityError, match="Schema validation failed"):
+            VoiceManager.verify_json_file(p, asset)
+
+
+def test_verify_json_file_propagates_oserror_on_ascii_rewrite(tmp_path: Path):
+    asset = VoiceModelAsset(
+        model_key="test",
+        onnx_filename="test.onnx",
+        json_filename="test.onnx.json",
+        onnx_url="https://huggingface.co/test.onnx",
+        json_url="https://huggingface.co/test.onnx.json",
+        approx_size_mb=1.2,
+    )
+    p = tmp_path / "test.onnx.json"
+    p.write_text(
+        json.dumps({"audio": {"sample_rate": 22050}, "phoneme_id_map": {"a": [1]}}),
+        encoding="utf-8",
+    )
+
+    with (
+        patch.object(Path, "write_text", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        VoiceManager.verify_json_file(p, asset)
+
+
+def test_download_voice_model_replaces_onnx_before_json(tmp_path: Path):
+    mgr = VoiceManager(voices_dir=tmp_path)
+    asset = MODEL_ASSETS["faber"]
+    old_json = tmp_path / asset.json_filename
+    old_onnx = tmp_path / asset.onnx_filename
+    old_json.write_text('{"old": true}', encoding="utf-8")
+    old_onnx.write_bytes(b"old-onnx")
+
+    def _fake_download(url, dest_path, max_bytes, progress_callback=None, timeout=30.0):
+        part = dest_path.with_suffix(dest_path.suffix + ".part")
+        part.write_bytes(b"new-content")
+        return part
+
+    replace_calls: list[tuple[str, str]] = []
+    orig_replace = os.replace
+
+    def _locked_onnx_replace(src, dst):
+        replace_calls.append((Path(src).name, Path(dst).name))
+        if Path(dst).name == asset.onnx_filename:
+            raise PermissionError("Locked by onnxruntime")
+        return orig_replace(src, dst)
+
+    with (
+        patch.object(mgr, "_download_file_verified", side_effect=_fake_download),
+        patch.object(VoiceManager, "verify_json_file"),
+        patch.object(VoiceManager, "verify_onnx_file"),
+        patch("core.audio.voice_manager.os.replace", side_effect=_locked_onnx_replace),
+        pytest.raises(PermissionError),
+    ):
+        mgr.download_voice_model("piper_faber")
+
+    assert replace_calls == [
+        (asset.onnx_filename + ".part", asset.onnx_filename),
+    ]
+    assert old_json.read_text(encoding="utf-8") == '{"old": true}'
+    assert not (tmp_path / (asset.onnx_filename + ".part")).exists()
+    assert not (tmp_path / (asset.json_filename + ".part")).exists()
+
+
+def test_download_file_verified_uses_validated_opener_and_empty_content_length(
+    tmp_path: Path,
+):
+    mgr = VoiceManager(voices_dir=tmp_path)
+    dest = tmp_path / "test.onnx.json"
+
+    mock_opener = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.__enter__.return_value = mock_resp
+    mock_resp.geturl.return_value = "https://us.aws.cdn.hf.co/model.onnx.json"
+    mock_resp.headers = {"Content-Length": ""}
+    mock_resp.read.side_effect = [b'{"ok": 1}', b""]
+    mock_opener.open.return_value = mock_resp
+
+    progress: list[tuple[int, int]] = []
+    with patch(
+        "core.audio.voice_manager.build_validated_https_opener",
+        return_value=mock_opener,
+    ) as mock_builder:
+        part = mgr._download_file_verified(
+            url="https://huggingface.co/model.onnx.json",
+            dest_path=dest,
+            max_bytes=1024,
+            progress_callback=lambda d, t: progress.append((d, t)),
+        )
+
+    mock_builder.assert_called_once()
+    assert part.read_bytes() == b'{"ok": 1}'
+    assert progress == [(9, 0)]
