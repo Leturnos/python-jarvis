@@ -73,7 +73,10 @@ def test_git_commit_success(mock_run, tmp_path: Path):
 
     tool = ScopedGitTool(path_guard=guard, allow_commit=True)
     result = tool.execute(
-        action="commit", workspace=str(workspace), message="feat: test commit"
+        action="commit",
+        workspace=str(workspace),
+        message="feat: test commit",
+        authorized=True,
     )
 
     assert result["success"] is True
@@ -128,3 +131,28 @@ def test_git_timeout_handling(mock_run, tmp_path: Path):
 
     assert result["success"] is False
     assert "expirou" in result["error"].lower()
+
+
+@patch("subprocess.run")
+def test_git_commit_requires_explicit_authorized_flag(mock_run, tmp_path: Path):
+    tool = ScopedGitTool(path_guard=PathGuard([str(tmp_path)]), allow_commit=True)
+    res_missing = tool.execute(
+        action="commit", workspace=str(tmp_path), message="feat: test"
+    )
+    assert res_missing["success"] is False
+    assert "não autorizado" in res_missing["error"].lower()
+    res_false = tool.execute(
+        action="commit",
+        workspace=str(tmp_path),
+        message="feat: test",
+        authorized=False,
+    )
+    assert res_false["success"] is False
+    res_truthy_str = tool.execute(
+        action="commit",
+        workspace=str(tmp_path),
+        message="feat: test",
+        authorized="true",
+    )
+    assert res_truthy_str["success"] is False
+    mock_run.assert_not_called()

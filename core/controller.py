@@ -12,8 +12,7 @@ from core.audio.stt_engine import stt_engine
 from core.execution.job_queue import Job, JobType
 from core.infra.logger_config import logger
 from core.runtime.state import JarvisState, state_manager
-from core.shared.utils import normalize_text
-from core.shared.voice_responses import CONFIRMATION_APPROVALS, CONFIRMATION_REJECTIONS
+from core.shared.voice_responses import evaluate_voice_confirmation
 
 
 class JarvisController:
@@ -398,17 +397,18 @@ class JarvisController:
                 text = stt_engine.transcribe(
                     audio_chunk, initial_prompt=confirmation_prompt
                 )
-                norm = normalize_text(text)
-                if any(word in norm for word in CONFIRMATION_APPROVALS):
+                decision = evaluate_voice_confirmation(text)
+                dialog = getattr(self.dispatcher, "active_dialog", None)
+                if decision == "approve":
                     logger.info(f"Voice confirmation: APPROVED ('{text}')")
-                    if self.dispatcher.active_dialog:
-                        self.dispatcher.active_dialog.approve()
-                    self.ignore_audio_until = now + 0.3
-                elif any(word in norm for word in CONFIRMATION_REJECTIONS):
+                    if dialog is not None:
+                        dialog.approve()
+                    self.ignore_audio_until = time.time() + 0.3
+                elif decision == "reject":
                     logger.info(f"Voice confirmation: REJECTED ('{text}')")
-                    if self.dispatcher.active_dialog:
-                        self.dispatcher.active_dialog.reject()
-                    self.ignore_audio_until = now + 0.3
+                    if dialog is not None:
+                        dialog.reject()
+                    self.ignore_audio_until = time.time() + 0.3
                 else:
                     logger.debug(
                         f"Voice confirmation unaligned: '{text}'. Still listening..."

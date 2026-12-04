@@ -5,6 +5,7 @@ from typing import Any
 
 from core.execution.execution_plan import RiskLevel
 from core.infra.config import config
+from core.infra.logger_config import logger
 from core.security.path_guard import PathGuard
 from core.shared.errors import SecurityError
 from core.tools.base import BaseTool
@@ -70,6 +71,7 @@ class ScopedGitTool(BaseTool):
         workspace: str = ".",
         message: str = "",
         max_lines: int | None = None,
+        authorized: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
         try:
@@ -84,7 +86,7 @@ class ScopedGitTool(BaseTool):
             limit = max_lines if max_lines is not None else self.default_max_diff_lines
             return self._git_diff(resolved_ws, limit)
         elif act == "commit":
-            return self._git_commit(resolved_ws, message)
+            return self._git_commit(resolved_ws, message, authorized=authorized)
         else:
             return {
                 "success": False,
@@ -182,12 +184,26 @@ class ScopedGitTool(BaseTool):
                 "error": "Executável do Git não encontrado no PATH.",
             }
 
-    def _git_commit(self, workspace: Path, message: str) -> dict[str, Any]:
+    def _git_commit(
+        self, workspace: Path, message: str, authorized: bool = False
+    ) -> dict[str, Any]:
         if not self.allow_commit:
             return {
                 "success": False,
                 "action": "commit",
                 "error": "Git commit is not allowed by configuration.",
+            }
+
+        if authorized is not True:
+            logger.warning(
+                "Refusing unauthorized git commit request without explicit confirmation."
+            )
+            return {
+                "success": False,
+                "action": "commit",
+                "error": (
+                    "Commit Git não autorizado. O commit exige confirmação explícita de segurança."
+                ),
             }
 
         msg = (message or "").strip()

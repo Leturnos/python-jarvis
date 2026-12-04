@@ -459,3 +459,78 @@ def test_mic_unplug_during_listening_resets_state_to_idle(mock_deps):
 
     assert state_manager.get_state() == JarvisState.IDLE
     assert controller.command_frames == []
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "não pode",
+        "não autorizo",
+        "não confirma",
+        "assim não",
+        "desautorizo",
+        "cancela",
+        "esquece",
+        "negativo",
+        "para",
+    ],
+)
+def test_voice_confirmation_rejects_negated_approval_phrases(phrase):
+    from core.shared.voice_responses import evaluate_voice_confirmation
+
+    assert evaluate_voice_confirmation(phrase) == "reject"
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    ["sim", "pode executar", "autorizo", "confirma", "vai", "executa"],
+)
+def test_voice_confirmation_approves_clear_affirmative_phrases(phrase):
+    from core.shared.voice_responses import evaluate_voice_confirmation
+
+    assert evaluate_voice_confirmation(phrase) == "approve"
+
+
+@pytest.mark.parametrize("phrase", ["", "   ", "talvez", "como assim"])
+def test_voice_confirmation_returns_unknown_for_ambiguous_phrases(phrase):
+    from core.shared.voice_responses import evaluate_voice_confirmation
+
+    assert evaluate_voice_confirmation(phrase) == "unknown"
+
+
+def test_controller_confirmation_rejects_negated_phrase_uses_fresh_time_and_snapshot(
+    mock_deps,
+):
+    active_dialog = MagicMock()
+    reads = 0
+
+    class _FlakyDialogDispatcher:
+        @property
+        def active_dialog(self):
+            nonlocal reads
+            reads += 1
+            return active_dialog if reads == 1 else None
+
+    mock_deps["dispatcher"] = _FlakyDialogDispatcher()
+    controller = JarvisController(**mock_deps)
+    state_manager.set_state(JarvisState.CONFIRMING_DRY_RUN)
+
+    controller.confirmation_frames = [b"data"] * 11
+    controller.confirmation_silence_start = 10.0
+    controller.confirmation_start_time = 10.0
+
+    pcm = np.zeros(1280, dtype=np.int16)
+
+    with (
+        patch("core.controller.stt_engine.transcribe", return_value="não pode"),
+        patch("core.controller.time.time", return_value=200.0),
+    ):
+        # Even if `now` passed into _handle_confirmation was stale (100.0),
+        # ignore_audio_until must be anchored to fresh time.time() (200.0 + 0.3),
+        # and active_dialog must be read only once via a local snapshot.
+        controller._handle_confirmation(pcm, rms=5.0, now=100.0)
+
+    assert reads == 1
+    active_dialog.reject.assert_called_once()
+    active_dialog.approve.assert_not_called()
+    assert controller.ignore_audio_until == pytest.approx(200.3)

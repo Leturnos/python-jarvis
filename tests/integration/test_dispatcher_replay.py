@@ -11,7 +11,6 @@ from core.execution.execution_plan import (
     StepType,
 )
 from core.persistence.history_db import HistoryManager
-from core.shared.errors import BusinessError
 
 
 @pytest.fixture
@@ -141,16 +140,17 @@ def test_replay_local_media_command(replay_env):
         tts_engine.speak.assert_called_with("Próxima faixa.")
 
 
-def test_get_last_successful_json_does_not_skip_null_action_json_row(tmp_path):
+def test_get_last_successful_json_skips_null_action_json_row(tmp_path):
     hm = HistoryManager(db_path=str(tmp_path / "null_gap.db"))
     try:
+        expected_json = json.dumps({"intent": "play_query", "steps": []})
         hm.log_execution(
             "tocar playlist",
             "voice",
             "play_query",
             "safe",
             "success",
-            action_json=json.dumps({"intent": "play_query", "steps": []}),
+            action_json=expected_json,
         )
         hm.log_execution(
             "ir dormir",
@@ -161,19 +161,18 @@ def test_get_last_successful_json_does_not_skip_null_action_json_row(tmp_path):
             action_json=None,
         )
 
-        assert hm.get_last_successful_json() is None
+        assert hm.get_last_successful_json() == expected_json
 
+        step_exec = MagicMock()
+        step_exec.execute_step.return_value = True
         dispatcher = ActionDispatcher(
-            config={},
-            step_executor=MagicMock(),
+            config={"dry_run": {"enabled": False}},
+            step_executor=step_exec,
             tts_engine=MagicMock(),
             plan_builder=MagicMock(),
         )
-        with (
-            patch("core.execution.dispatcher.history_manager", hm),
-            pytest.raises(BusinessError),
-        ):
-            dispatcher.replay_last_command()
+        with patch("core.execution.dispatcher.history_manager", hm):
+            assert dispatcher.replay_last_command() is True
     finally:
         hm.close()
 

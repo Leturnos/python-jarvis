@@ -154,10 +154,152 @@ class TestSecurityDialogManager(unittest.TestCase):
             t.start()
             t.join()
 
-            mock_ask.assert_called_once_with("secondary thread action", timeout=45.0)
+            mock_ask.assert_called_once_with("secondary thread action", timeout=None)
             self.assertTrue(result[0])
             self.assertTrue(dialog.user_result)
             self.assertTrue(dialog.confirmed_event.is_set())
+
+
+def test_security_dialog_plaintext_fadeout_lock_and_auto_reject():
+    import time
+
+    from PySide6.QtCore import Qt
+
+    from core.ui.security_ui import SecurityDialogWidget
+
+    _ = QApplication.instance() or QApplication([])
+    dlg = SecurityDialogWidget("<b>EXEC</b>\n<!--\nSteps:\n- rm -->", timeout_seconds=1)
+    assert dlg.cmd_box.textFormat() == Qt.TextFormat.PlainText
+    dlg.show()
+    dlg.reject()
+    dlg.accept()  # Must NOT invert to Accepted during 190ms fade-out
+
+    deadline = time.monotonic() + 1.5
+    while dlg.isVisible() and time.monotonic() < deadline:
+        QApplication.processEvents()
+        time.sleep(0.01)
+
+    assert not dlg.isVisible()
+    assert dlg.result() == QDialog.DialogCode.Rejected
+
+
+def test_security_dialog_auto_rejects_when_countdown_reaches_zero():
+    from core.ui.security_ui import SecurityDialogWidget
+
+    _ = QApplication.instance() or QApplication([])
+    dlg = SecurityDialogWidget("Run cmd", timeout_seconds=1)
+    dlg.show()
+    dlg._countdown_timer.start()
+    dlg._tick_count = 1
+    with patch.object(dlg, "reject", wraps=dlg.reject) as mock_reject:
+        dlg._on_countdown_tick()
+        mock_reject.assert_called_once()
+    assert dlg._countdown_timer.isActive() is False
+    assert dlg._closing_animated is True
+    dlg.close()
+
+
+def test_security_dialog_manager_timeout_alignment_delete_later_and_lock():
+    import threading
+    from threading import Event
+
+    from core.ui.security_ui import SecurityDialogManager
+
+    _ = QApplication.instance() or QApplication([])
+    manager = SecurityDialogManager()
+    assert hasattr(manager, "_auth_lock")
+
+    # 1. Verify on_finished calls deleteLater()
+    result_box = {"result": False}
+    done_event = Event()
+    with (
+        patch.object(QDialog, "show"),
+        patch.object(QDialog, "raise_"),
+        patch.object(QDialog, "activateWindow"),
+    ):
+        manager._on_show_dialog("Test DeleteLater", result_box, done_event)
+        dlg = manager.active_dialog
+        assert dlg is not None
+        with patch.object(dlg, "deleteLater") as mock_del:
+            dlg.finished.emit(int(QDialog.DialogCode.Rejected))
+            mock_del.assert_called_once()
+
+    # 2. Verify ask_authorization default timeout aligns with dry_run.timeout_seconds + 2.0
+    recorded_timeouts: list[float | None] = []
+
+    class _FakeEvent:
+        def wait(self, timeout=None):
+            recorded_timeouts.append(timeout)
+            return False
+
+        def set(self):
+            pass
+
+    with (
+        patch("core.ui.security_ui.Event", return_value=_FakeEvent()),
+        patch.dict("core.ui.security_ui.config", {"dry_run": {"timeout_seconds": 12}}),
+    ):
+        res_box = [None]
+
+        def worker():
+            res_box[0] = manager.ask_authorization("Aligned timeout action")
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(timeout=2.0)
+
+    assert res_box[0] is False
+    assert recorded_timeouts == [14.0]
+
+    # 3. Verify concurrent ask_authorization calls are serialized by _auth_lock
+    overlap_detected = False
+    active_count = 0
+    count_lock = threading.Lock()
+    order: list[str] = []
+
+    class _ImmediateEvent:
+        def wait(self, timeout=None):
+            nonlocal overlap_detected, active_count
+            with count_lock:
+                active_count += 1
+                if active_count > 1:
+                    overlap_detected = True
+            time.sleep(0.05)
+            with count_lock:
+                active_count -= 1
+            return True
+
+        def set(self):
+            pass
+
+    import time
+
+    from PySide6.QtCore import Qt
+
+    def fake_emit(desc, res_box_arg, done_ev_arg):
+        order.append(desc)
+        res_box_arg["result"] = True
+
+    manager.show_requested.disconnect(manager._on_show_dialog)
+    manager.show_requested.connect(fake_emit, Qt.ConnectionType.DirectConnection)
+    try:
+        with patch("core.ui.security_ui.Event", side_effect=lambda: _ImmediateEvent()):
+            t1 = threading.Thread(
+                target=lambda: manager.ask_authorization("first", timeout=1.0)
+            )
+            t2 = threading.Thread(
+                target=lambda: manager.ask_authorization("second", timeout=1.0)
+            )
+            t1.start()
+            t2.start()
+            t1.join(timeout=2.0)
+            t2.join(timeout=2.0)
+    finally:
+        manager.show_requested.disconnect(fake_emit)
+        manager.show_requested.connect(manager._on_show_dialog)
+
+    assert overlap_detected is False
+    assert len(order) == 2
 
 
 if __name__ == "__main__":

@@ -116,3 +116,45 @@ def test_sqlite_base_memory_db_skips_wal_pragma(monkeypatch):
 
     assert not any("JOURNAL_MODE=WAL" in p.upper() for p in executed_pragmas)
     assert any("BUSY_TIMEOUT=5000" in p.upper() for p in executed_pragmas)
+
+
+def test_get_last_successful_json_skips_null_entries_from_sleep_and_mute(
+    tmp_path: Path,
+):
+    hm = HistoryManager(db_path=str(tmp_path / "history_skip_null.db"))
+    try:
+        hm.log_execution(
+            "abrir spotify",
+            "voice",
+            "open_spotify",
+            "safe",
+            "success",
+            action_json='{"intent": "open_spotify", "steps": []}',
+        )
+        hm.log_execution(
+            "ir dormir",
+            "voice",
+            "sleep",
+            "safe",
+            "success",
+            action_json=None,
+        )
+        hm.log_execution(
+            "silenciar",
+            "voice",
+            "mute",
+            "safe",
+            "success",
+            action_json=None,
+        )
+        last = hm.get_last_successful_json()
+        assert last == '{"intent": "open_spotify", "steps": []}'
+    finally:
+        hm.close()
+
+
+def test_metrics_worker_calls_task_done_on_shutdown_sentinel(tmp_path: Path):
+    hm = HistoryManager(db_path=str(tmp_path / "history_metrics_done.db"))
+    hm.log_metric("test_metric", 1.5)
+    hm.close()
+    assert hm.metrics_queue.unfinished_tasks == 0
