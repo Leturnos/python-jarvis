@@ -391,6 +391,12 @@ class ActivationManager:
         # 2. Check Push-To-Talk (Priority)
         if self.mode in ("hybrid", "push_to_talk"):
             if self.ptt_behavior == "toggle":
+                if (
+                    self.is_ptt_active
+                    and context.current_state != JarvisState.LISTENING
+                ):
+                    # Listening ended via VAD silence or timeout; clear stale toggle latch.
+                    self.is_ptt_active = False
                 if rising_edge:
                     if not self.is_ptt_active:
                         self.is_ptt_active = True

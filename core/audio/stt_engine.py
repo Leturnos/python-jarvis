@@ -1,4 +1,5 @@
 import gc
+import sys
 import threading
 from typing import Any
 
@@ -82,6 +83,8 @@ class STTEngine:
 
     def unload(self) -> None:
         """Unloads the model and clears memory references."""
+        if sys.is_finalizing():
+            return
         with self._lock:
             if self._unload_timer is not None:
                 self._unload_timer.cancel()

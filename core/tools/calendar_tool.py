@@ -77,8 +77,12 @@ class CalendarTool(BaseTool):
     def ics_url(self) -> str:
         if self._ics_url_override is not None:
             return self._ics_url_override
-        configured = config.get("tools", {}).get("calendar", {}).get("ics_url", "")
-        return str(configured).strip()
+        configured = str(
+            config.get("tools", {}).get("calendar", {}).get("ics_url", "")
+        ).strip()
+        if configured == "https://example.com/calendar.ics":
+            return ""
+        return configured
 
     def get_parameters_schema(self) -> dict[str, Any]:
         return {

@@ -442,3 +442,36 @@ def test_is_hotkey_pressed_supports_space_and_f12_via_vk_map(
 
     am.ptt_key = ""
     assert am.is_hotkey_pressed() is False
+
+
+def test_ptt_toggle_recovers_after_vad_or_timeout_returns_to_idle() -> None:
+    mgr = ActivationManager(
+        {
+            "voice_activation": {
+                "mode": "push_to_talk",
+                "push_to_talk": {"behavior": "toggle"},
+            }
+        }
+    )
+    # 1. Start listening on first press
+    assert (
+        mgr.evaluate(
+            ActivationContext(0.0, None, False, True, JarvisState.IDLE, 1.0)
+        ).action_type
+        == ActivationActionType.TRIGGER_PTT_START
+    )
+    # 2. Release key in LISTENING
+    assert (
+        mgr.evaluate(
+            ActivationContext(0.0, None, False, False, JarvisState.LISTENING, 1.2)
+        ).action_type
+        == ActivationActionType.NONE
+    )
+    # 3. VAD silence/timeout returns controller to IDLE without TRIGGER_PTT_STOP;
+    #    pressing PTT again in IDLE must start a new session instead of being wedged.
+    assert (
+        mgr.evaluate(
+            ActivationContext(0.0, None, False, True, JarvisState.IDLE, 3.0)
+        ).action_type
+        == ActivationActionType.TRIGGER_PTT_START
+    )

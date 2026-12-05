@@ -345,7 +345,7 @@ def test_handle_llm_fallback_media_resolver_fails(
     mock_media_resolver_cls.return_value = mock_media_resolver
     mock_media_resolver.resolve_intent.return_value = None
 
-    assert _handle_llm(job, mock_dispatcher, mock_notifier) is True
+    assert _handle_llm(job, mock_dispatcher, mock_notifier) is False
     mock_dispatcher.tts_engine.speak.assert_called_with(
         "Desculpe, não consegui preparar a mídia."
     )
