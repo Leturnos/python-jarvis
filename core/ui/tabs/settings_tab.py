@@ -193,6 +193,7 @@ class SettingsTab(QWidget):
 
     autostart_toggled = Signal(bool)
     provider_changed = Signal(str)
+    command_palette_hotkey_changed = Signal(str)
     restart_requested = Signal()
     update_restart_requested = Signal(Path)
     update_checked = Signal(object)
@@ -1538,19 +1539,7 @@ class SettingsTab(QWidget):
         except Exception as e:
             logger.warning(f"Could not persist shortcuts to yaml: {e}")
 
-        try:
-            win = self.window()
-            if hasattr(win, "parent"):
-                parent = win.parent()
-                update_fn = (
-                    getattr(parent, "update_command_palette_hotkey", None)
-                    if parent is not None
-                    else None
-                )
-                if callable(update_fn):
-                    update_fn(cp_key)
-        except Exception as e:
-            logger.debug(f"Could not update app_controller hotkey: {e}")
+        self.command_palette_hotkey_changed.emit(cp_key)
 
         show_success(
             "Atalhos salvos",

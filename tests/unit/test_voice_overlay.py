@@ -34,3 +34,25 @@ def test_voice_overlay_initial_and_ready():
     }
     hud.update_from_snapshot(snapshot)
     assert hud.status_label.text() == "Pronto"
+
+
+def test_voice_overlay_hud_renders_visible_pill_background():
+    from unittest.mock import patch
+
+    from PySide6.QtWidgets import QFrame
+
+    app = QApplication.instance() or QApplication([])
+    hud = VoiceOverlayHUD()
+    assert isinstance(getattr(hud, "container_frame", None), QFrame)
+    assert hud.container_frame.objectName() == "HUDContainer"
+    hud.show()
+    app.processEvents()
+    img = hud.grab().toImage()
+    hud.close()
+    assert img.pixelColor(20, hud.height() // 2).alpha() > 150
+
+    with patch.object(hud, "_reposition_bottom_center") as mock_reposition:
+        hud.update_from_snapshot(
+            {"status": "Pronto", "score": 0.0, "volume": 0, "state": JarvisState.IDLE}
+        )
+        mock_reposition.assert_not_called()

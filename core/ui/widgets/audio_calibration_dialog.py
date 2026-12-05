@@ -55,6 +55,9 @@ class AudioCalibrationDialog(QDialog):
         self._current_utterance_max_rms: float = 0.0
         self._is_utterance_active: bool = False
         self._test_feedback_timer: QTimer | None = None
+        self._step_advance_timer = QTimer(self)
+        self._step_advance_timer.setSingleShot(True)
+        self._step_advance_timer.timeout.connect(self._on_step_advance_timeout)
         self._is_test_detected: bool = False
         self._previous_state: JarvisState = JarvisState.IDLE
 
@@ -81,6 +84,7 @@ class AudioCalibrationDialog(QDialog):
         self.setWindowTitle("Jarvis - Calibração de Microfone & Wake Word")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setFixedWidth(560)
         self.setMinimumHeight(510)
         self.setModal(True)
@@ -323,6 +327,11 @@ class AudioCalibrationDialog(QDialog):
                 pass
 
         try:
+            self._step_advance_timer.stop()
+        except Exception:
+            pass
+
+        try:
             if hasattr(self.ui_adapter, "calibration_data_updated"):
                 try:
                     self.ui_adapter.calibration_data_updated.disconnect(
@@ -336,13 +345,18 @@ class AudioCalibrationDialog(QDialog):
         try:
             if state_manager.get_state() == JarvisState.CALIBRATING:
                 target_state = (
-                    JarvisState.MUTED
-                    if self._previous_state == JarvisState.MUTED
+                    self._previous_state
+                    if self._previous_state
+                    in (
+                        JarvisState.MUTED,
+                        JarvisState.SLEEPING,
+                        JarvisState.SUSPENDED,
+                    )
                     else JarvisState.IDLE
                 )
                 state_manager.set_state(target_state)
         except Exception as e:
-            logger.debug(f"Error restoring IDLE/MUTED state: {e}")
+            logger.debug(f"Error restoring previous state: {e}")
 
     def _on_primary_action(self) -> None:
         if self.current_step == 0:
@@ -459,6 +473,12 @@ class AudioCalibrationDialog(QDialog):
             )
             self.badge_label.setStyleSheet("color: #57d9a3; font-weight: 600;")
 
+    def _on_step_advance_timeout(self) -> None:
+        if len(self.samples) < self.TOTAL_STEPS:
+            self._start_step(len(self.samples) + 1)
+        else:
+            self._show_results()
+
     def _record_sample(self, peak_score: float, peak_rms: float) -> None:
         if len(self.samples) >= self.TOTAL_STEPS:
             return
@@ -477,11 +497,11 @@ class AudioCalibrationDialog(QDialog):
         )
         self.badge_label.setStyleSheet("color: #4cc2ff; font-weight: 600;")
 
+        self._step_advance_timer.stop()
         if len(self.samples) < self.TOTAL_STEPS:
-            # Short delay before next step
-            QTimer.singleShot(1000, lambda: self._start_step(len(self.samples) + 1))
+            self._step_advance_timer.start(1000)
         else:
-            QTimer.singleShot(800, self._show_results)
+            self._step_advance_timer.start(800)
 
     @staticmethod
     def calculate_recommendations(

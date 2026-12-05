@@ -1,4 +1,5 @@
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QHeaderView,
     QPushButton,
     QTableWidget,
@@ -25,6 +26,7 @@ class HistoryTab(QWidget):
 
         self.table = QTableWidget(self)
         self.table.setColumnCount(4)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setHorizontalHeaderLabels(
             ["ID", "Horário", "Comando / Pergunta", "Resultado"]
         )

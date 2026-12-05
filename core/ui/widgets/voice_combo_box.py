@@ -9,7 +9,15 @@ from PySide6.QtGui import (
     QPaintEvent,
     QPen,
 )
-from PySide6.QtWidgets import QPushButton, QSizePolicy, QStyleOptionViewItem, QWidget
+from PySide6.QtWidgets import (
+    QPushButton,
+    QSizePolicy,
+    QStyle,
+    QStyleOptionButton,
+    QStyleOptionViewItem,
+    QStylePainter,
+    QWidget,
+)
 from qfluentwidgets import ComboBox, FluentIcon, isDarkTheme
 from qfluentwidgets.components.widgets.combo_box import ComboBoxMenu
 from qfluentwidgets.components.widgets.menu import (
@@ -181,11 +189,11 @@ class TwoColumnVoiceComboBox(ComboBox):
 
     def paintEvent(self, e: QPaintEvent) -> None:  # noqa: N802
         saved_text = self.text()
-        QPushButton.setText(self, "")
-        QPushButton.paintEvent(self, e)
-        QPushButton.setText(self, saved_text)
-
-        painter = QPainter(self)
+        painter = QStylePainter(self)
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        opt.text = ""
+        painter.drawControl(QStyle.ControlElement.CE_PushButton, opt)
         painter.setRenderHints(
             QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing
         )

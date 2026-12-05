@@ -41,6 +41,21 @@ def test_history_tab_headers_and_buttons_in_portuguese():
     assert headers == ["ID", "Horário", "Comando / Pergunta", "Resultado"]
 
 
+def test_history_tab_disables_cell_editing():
+    from PySide6.QtWidgets import QAbstractItemView
+
+    _ = QApplication.instance() or QApplication([])
+    ui_adapter = MagicMock()
+    ui_adapter.wakeword_name = "Hey Jarvis"
+    ui_adapter.visual_state_updated.connect = MagicMock()
+
+    window = MainWindow(ui_adapter)
+    assert (
+        window.history_tab.table.editTriggers()
+        == QAbstractItemView.EditTrigger.NoEditTriggers
+    )
+
+
 @patch("core.ui.tabs.settings_tab.show_success")
 @patch(
     "core.ui.tabs.settings_tab.KeyringManager.validate_provider_key",
