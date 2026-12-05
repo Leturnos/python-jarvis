@@ -672,3 +672,43 @@ def test_settings_tab_notification_style_selector_and_preview():
             assert kwargs.get("level") == "info"
     finally:
         config["notifications"] = orig_notif
+
+
+def test_dry_run_disable_requires_confirmation_modal():
+    from core.infra.config import config
+
+    _ = QApplication.instance() or QApplication([])
+    ui_adapter = MagicMock()
+    ui_adapter.wakeword_name = "Hey Jarvis"
+    ui_adapter.visual_state_updated.connect = MagicMock()
+
+    orig_dry_run = config.get("dry_run", {}).copy()
+    try:
+        config["dry_run"] = {"enabled": True}
+        win = MainWindow(ui_adapter)
+        tab = win.settings_tab
+        tab.dry_run_switch.blockSignals(True)
+        tab.dry_run_switch.setChecked(True)
+        tab.dry_run_switch.blockSignals(False)
+
+        with (
+            patch("core.ui.tabs.settings_tab.MessageBox") as mock_msg_cls,
+            patch(
+                "core.ui.tabs.settings_tab.update_yaml_bool_setting"
+            ) as mock_bool_setting,
+        ):
+            # User cancels disabling confirmation
+            mock_msg_cls.return_value.exec.return_value = False
+            tab.dry_run_switch.setChecked(False)
+            assert tab.dry_run_switch.isChecked() is True
+            assert config["dry_run"]["enabled"] is True
+            mock_bool_setting.assert_not_called()
+
+            # User confirms disabling confirmation
+            mock_msg_cls.return_value.exec.return_value = True
+            tab.dry_run_switch.setChecked(False)
+            assert tab.dry_run_switch.isChecked() is False
+            assert config["dry_run"]["enabled"] is False
+            mock_bool_setting.assert_called_once_with("dry_run", "enabled", False)
+    finally:
+        config["dry_run"] = orig_dry_run

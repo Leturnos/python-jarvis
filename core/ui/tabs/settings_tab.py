@@ -21,6 +21,7 @@ from qfluentwidgets import (
     CaptionLabel,
     ComboBox,
     FluentIcon,
+    MessageBox,
     PasswordLineEdit,
     PrimaryPushButton,
     ProgressBar,
@@ -1858,6 +1859,22 @@ class SettingsTab(QWidget):
             logger.warning(f"Could not persist auto_suspend.fullscreen: {e}")
 
     def _on_dry_run_toggled(self, checked: bool) -> None:
+        if not checked:
+            dialog = MessageBox(
+                "Desativar confirmações de risco?",
+                "Sem essa proteção, comandos de terminal, alterações de arquivos e "
+                "commits poderão ser executados automaticamente sem pedir sua "
+                "confirmação prévia.\n\nTem certeza que deseja desativar?",
+                self.window(),
+            )
+            dialog.yesButton.setText("Desativar mesmo assim")
+            dialog.cancelButton.setText("Manter ativo")
+            if not dialog.exec():
+                self.dry_run_switch.blockSignals(True)
+                self.dry_run_switch.setChecked(True)
+                self.dry_run_switch.blockSignals(False)
+                return
+
         config.setdefault("dry_run", {})["enabled"] = checked
         try:
             update_yaml_bool_setting("dry_run", "enabled", checked)

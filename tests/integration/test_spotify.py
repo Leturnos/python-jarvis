@@ -694,8 +694,16 @@ def test_spotify_click_play_aborts_when_foreground_is_not_spotify():
 
 
 def test_spotify_provider_auto_creates_missing_playlists_file(tmp_path):
-    with patch("core.media.providers.spotify.get_app_root", return_value=tmp_path):
-        expected_file = tmp_path / "data" / "media" / "playlists.json"
+    app_dir = tmp_path / "app"
+    user_data_dir = tmp_path / "appdata" / "data"
+    with (
+        patch("core.media.providers.spotify.get_app_root", return_value=app_dir),
+        patch(
+            "core.media.providers.spotify.get_user_data_dir",
+            return_value=user_data_dir,
+        ),
+    ):
+        expected_file = user_data_dir / "media" / "playlists.json"
         assert not expected_file.exists()
 
         provider = SpotifyProvider()
@@ -709,3 +717,30 @@ def test_spotify_provider_auto_creates_missing_playlists_file(tmp_path):
         plan = provider.resolve(intent)
         assert plan is not None
         assert plan.playlist_key == "gaming"
+
+
+def test_spotify_provider_seeds_user_playlists_from_app_root(tmp_path):
+    import json
+
+    app_dir = tmp_path / "app"
+    seed_file = app_dir / "data" / "media" / "playlists.json"
+    seed_file.parent.mkdir(parents=True, exist_ok=True)
+    custom_catalog = {
+        "intents": {"custom_mood": "spotify:playlist:custom123"},
+        "keywords": {"custom_mood": ["synthwave"]},
+    }
+    seed_file.write_text(json.dumps(custom_catalog), encoding="utf-8")
+
+    user_data_dir = tmp_path / "appdata" / "data"
+    with (
+        patch("core.media.providers.spotify.get_app_root", return_value=app_dir),
+        patch(
+            "core.media.providers.spotify.get_user_data_dir",
+            return_value=user_data_dir,
+        ),
+    ):
+        provider = SpotifyProvider()
+        user_file = user_data_dir / "media" / "playlists.json"
+        assert user_file.exists()
+        assert json.loads(user_file.read_text(encoding="utf-8")) == custom_catalog
+        assert provider._load_intents()["custom_mood"] == "spotify:playlist:custom123"
