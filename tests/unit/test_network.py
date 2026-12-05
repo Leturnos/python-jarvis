@@ -80,3 +80,43 @@ def test_check_internet_connection_caches_positive_result_only(monkeypatch):
     monkeypatch.setattr(network, "_check_socket", mock_check_socket)
     assert network.check_internet_connection_async(timeout=0.5) is True
     assert calls == 2
+
+
+def test_network_check_does_not_wedge_when_sockets_hang(monkeypatch):
+    import threading
+
+    release = threading.Event()
+    calls = 0
+
+    def slow_or_fast_socket(host: str, port: int, timeout: float) -> bool:
+        nonlocal calls
+        calls += 1
+        if host == "10.0.0.1":
+            release.wait(2.0)
+            return False
+        return True
+
+    monkeypatch.setattr(network, "_check_socket", slow_or_fast_socket)
+    # Saturate twice with hanging host
+    assert (
+        network.check_internet_connection_async(
+            host="10.0.0.1", port=443, timeout=0.05, use_cache=False
+        )
+        is False
+    )
+    assert (
+        network.check_internet_connection_async(
+            host="10.0.0.1", port=443, timeout=0.05, use_cache=False
+        )
+        is False
+    )
+    # Subsequent check on fast host must still complete promptly
+    t0 = time.monotonic()
+    assert (
+        network.check_internet_connection_async(
+            host="1.1.1.1", port=443, timeout=0.2, use_cache=False
+        )
+        is True
+    )
+    assert time.monotonic() - t0 < 0.5
+    release.set()

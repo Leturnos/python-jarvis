@@ -1,4 +1,3 @@
-import logging
 import socket
 import ssl
 import threading
@@ -7,16 +6,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import certifi
 
+from core.infra.logger_config import logger
 from core.shared.errors import SecurityError
-
-logger = logging.getLogger(__name__)
-
-_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="NetCheckWorker")
 
 DEFAULT_ENDPOINTS: list[tuple[str, int]] = [
     ("8.8.8.8", 53),
@@ -96,11 +91,25 @@ def check_internet_connection_async(
 
     per_endpoint_timeout = min(timeout, max(0.12, timeout / len(endpoints)))
 
+    result_box: list[bool] = [False]
+    done = threading.Event()
+
+    def _run_probe() -> None:
+        try:
+            result_box[0] = _check_endpoints(endpoints, per_endpoint_timeout, timeout)
+        except Exception as exc:
+            logger.debug(f"Network check probe error: {exc}")
+            result_box[0] = False
+        finally:
+            done.set()
+
     try:
-        future = _executor.submit(
-            _check_endpoints, endpoints, per_endpoint_timeout, timeout
+        probe_thread = threading.Thread(
+            target=_run_probe, daemon=True, name="NetCheckProbe"
         )
-        is_online = future.result(timeout=timeout + 0.15)
+        probe_thread.start()
+        completed = done.wait(timeout=timeout + 0.15)
+        is_online = result_box[0] if completed else False
         if is_default_probe:
             with _cache_lock:
                 _last_online_monotonic = time.monotonic() if is_online else 0.0

@@ -396,3 +396,68 @@ def test_synthesize_tool_response_keeps_git_on_structured_json(
     mock_stream.assert_not_called()
     mock_execute.assert_called_once()
     assert result["message"] == "Sem alterações pendentes."
+
+
+def test_reinit_provider_does_not_block_while_llm_request_in_flight(monkeypatch):
+    import threading
+    import time
+    from unittest.mock import MagicMock
+
+    agent = LLMAgent()
+    started, release = threading.Event(), threading.Event()
+
+    def slow_gen(prompt):
+        started.set()
+        release.wait(2.0)
+        return MagicMock(content='{"type":"chat","message":"ok"}', usage={})
+
+    monkeypatch.setattr(agent.provider, "generate_content", slow_gen)
+    t = threading.Thread(target=lambda: agent.generate_text("hi"), daemon=True)
+    t.start()
+    assert started.wait(1.0)
+    t0 = time.monotonic()
+    with patch("core.ai.llm_agent.LiteLLMProvider"):
+        agent.reinit_provider()
+    assert time.monotonic() - t0 < 0.3
+    release.set()
+    t.join(2.0)
+
+
+def test_auth_error_preserved_as_cause_without_double_wrapping(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from core.llm.models import LLMAuthenticationError
+    from core.shared.errors import TechnicalError
+
+    monkeypatch.setattr(
+        "core.llm.litellm_provider.KeyringManager.get_secret", lambda *a: None
+    )
+    monkeypatch.setattr("core.llm.litellm_provider.dotenv_values", lambda *_a, **_k: {})
+    agent = LLMAgent()
+    monkeypatch.setattr(
+        agent.provider,
+        "generate_content",
+        MagicMock(side_effect=LLMAuthenticationError("bad key")),
+    )
+    with pytest.raises(TechnicalError) as exc_info:
+        agent.process_instruction("abra o bloco de notas")
+    assert isinstance(exc_info.value.__cause__, LLMAuthenticationError)
+
+
+def test_plan_action_steps_skipped_for_system_intents(monkeypatch):
+    from unittest.mock import MagicMock
+
+    agent = LLMAgent()
+    resp = MagicMock(
+        content='{"type":"action","intent":"sleep","explanation":"Vou dormir","global_risk":"safe","steps":[]}',
+        usage={"total_tokens": 10},
+    )
+    monkeypatch.setattr(agent, "_execute_with_fallback", lambda prompt: resp)
+    plan_mock = MagicMock(return_value=[{"type": "command", "command": "echo x"}])
+    monkeypatch.setattr(agent, "plan_action_steps", plan_mock)
+    monkeypatch.setattr("core.ai.llm_agent.llm_cache.get", lambda _q: None)
+    monkeypatch.setattr("core.ai.llm_agent.llm_cache.set", lambda _q, _r: None)
+
+    result = agent.process_instruction("vá descansar")
+    assert result["intent"] == "sleep"
+    plan_mock.assert_not_called()
