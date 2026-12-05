@@ -7,7 +7,9 @@ orchestrating the execution of both static (wakeword-based) and dynamic
 
 import json
 import threading
-from typing import Any
+from collections.abc import Callable
+from functools import wraps
+from typing import Any, cast
 
 from core.ai.command_resolver import CommandResolver
 from core.ai.conversation_memory import conversation_memory
@@ -34,6 +36,20 @@ from core.shared.utils import time_it
 from core.tools.dev_port_tool import DevPortTool
 from core.tools.tool_registry import tool_registry
 from core.ui.security_ui import SecurityDialog
+
+
+def _serialized_execution[F: Callable[..., Any]](fn: F) -> F:
+    """Serializes ActionDispatcher public entry points using its re-entrant lock."""
+
+    @wraps(fn)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        lock = getattr(self, "_exec_lock", None)
+        if lock is not None and hasattr(lock, "_is_owned"):
+            with lock:
+                return fn(self, *args, **kwargs)
+        return fn(self, *args, **kwargs)
+
+    return cast(F, wrapper)
 
 
 class ActionDispatcher:
@@ -81,6 +97,7 @@ class ActionDispatcher:
         self._active_tool_replay: dict[str, Any] | None = None
         self._skip_tts_for_current_dynamic = False
         self._auth_exec_state = threading.local()
+        self._exec_lock = threading.RLock()
         self._callbacks_bound = False
         self._bind_tool_callbacks()
 
@@ -99,6 +116,7 @@ class ActionDispatcher:
         except Exception as e:
             logger.debug(f"Could not bind tool callbacks on dispatcher init: {e}")
 
+    @_serialized_execution
     def handle_plan(self, plan: ExecutionPlan) -> bool:
         """Processes an ExecutionPlan, including validation and user confirmation.
 
@@ -602,6 +620,7 @@ class ActionDispatcher:
             return self.plan_builder.build_plugin_plan(action_config)
         return None
 
+    @_serialized_execution
     def handle(self, wakeword_name: str, confidence: float = 1.0) -> None:
         """Handles a static wakeword command by building its plan and executing via handle_plan."""
         logger.info(f"Dispatching action for: {wakeword_name}")
@@ -639,6 +658,7 @@ class ActionDispatcher:
         """Dispatches a dynamic action config by delegating to handle_dynamic."""
         self.handle_dynamic(action_config)
 
+    @_serialized_execution
     def handle_dynamic(self, action_config: dict[str, Any]) -> None:
         """Handles a dynamic action by building its plan and routing through handle_plan."""
         logger.info(f"Dispatching dynamic action: {action_config}")
@@ -697,6 +717,7 @@ class ActionDispatcher:
             logger.error(f"Failed to build plan for dynamic action: {e}")
             self.tts_engine.speak(str(e))
 
+    @_serialized_execution
     def handle_tool_call(
         self, original_query: str, action_json: dict[str, Any], notifier: Any = None
     ) -> bool:
@@ -825,6 +846,7 @@ class ActionDispatcher:
             self._active_tool_replay = None
         return True
 
+    @_serialized_execution
     def handle_media(self, action_json: dict[str, Any]) -> bool:
         """Resolves and dispatches media automation plans (Spotify and OS Media)."""
         from core.media.models import (  # noqa: PLC0415
@@ -933,6 +955,7 @@ class ActionDispatcher:
             return success
         return False
 
+    @_serialized_execution
     def dispatch(self, text: str) -> bool:
         """Processes a natural language text instruction through local resolver -> LLM pipeline."""
         if hasattr(self.tts_engine, "clear_queue"):

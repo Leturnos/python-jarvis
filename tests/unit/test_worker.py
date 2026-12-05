@@ -706,3 +706,45 @@ def test_handle_llm_local_sleep_command(
     mock_dispatcher.handle_plan.assert_called_once()
     plan = mock_dispatcher.handle_plan.call_args[0][0]
     assert plan.intent == "sleep"
+
+
+@patch("core.execution.worker.resolver")
+@patch("core.execution.worker.llm_agent")
+def test_handle_llm_resets_source_and_propagates_handle_plan_false(
+    mock_llm: MagicMock,
+    mock_resolver: MagicMock,
+    mock_dispatcher: MagicMock,
+    mock_notifier: MagicMock,
+) -> None:
+    mock_dispatcher.last_input_source = "stale_plugin"
+    mock_resolver.resolve.return_value = None
+    mock_llm.process_instruction.return_value = {
+        "schema_version": "1.0",
+        "type": "action",
+        "intent": "abrir_calc",
+        "explanation": "Abrir",
+        "global_risk": "safe",
+        "steps": [{"type": "open_app", "target": "calc.exe"}],
+    }
+    mock_dispatcher.handle_plan.return_value = False
+    job = Job(type=JobType.LLM_DYNAMIC, payload=b"", payload_text="abra calculadora")
+
+    result = _handle_llm(job, mock_dispatcher, mock_notifier)
+
+    assert result is False
+    assert mock_dispatcher.last_input_source == "voice_llm"
+
+
+def test_worker_walks_nested_cause_chain_for_auth_error() -> None:
+    from core.execution.worker import _find_exception_in_chain
+    from core.llm import LLMAuthenticationError
+    from core.shared.errors import TechnicalError
+
+    root_auth = LLMAuthenticationError("invalid api key")
+    mid = RuntimeError("wrapper")
+    mid.__cause__ = root_auth
+    outer = TechnicalError("llm failed")
+    outer.__cause__ = mid
+
+    found = _find_exception_in_chain(outer, (LLMAuthenticationError,))
+    assert found is root_auth
