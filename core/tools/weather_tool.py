@@ -10,6 +10,7 @@ from typing import Any
 from core.execution.execution_plan import RiskLevel
 from core.infra.config import config
 from core.infra.logger_config import logger
+from core.infra.network import get_ssl_context
 from core.tools.base import BaseTool
 
 
@@ -236,7 +237,9 @@ class WeatherTool(BaseTool):
             url, headers={"User-Agent": "Jarvis-AI-Assistant/1.0"}
         )
 
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with urllib.request.urlopen(
+            req, timeout=self.timeout, context=get_ssl_context()
+        ) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
         results = data.get("results")
@@ -297,6 +300,8 @@ class WeatherTool(BaseTool):
             url, headers={"User-Agent": "Jarvis-AI-Assistant/1.0"}
         )
 
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with urllib.request.urlopen(
+            req, timeout=self.timeout, context=get_ssl_context()
+        ) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return data if isinstance(data, dict) else {}

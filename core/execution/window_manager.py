@@ -259,7 +259,20 @@ class WindowManager:
                         elif window_title_pattern and re.search(
                             window_title_pattern, title, re.IGNORECASE
                         ):
-                            is_match = True
+                            editor_exes = {
+                                "code",
+                                "cursor",
+                                "pycharm64",
+                                "devenv",
+                                "windowsterminal",
+                            }
+                            exe_stem = executable.lower().removesuffix(".exe")
+                            if (
+                                not executable_name
+                                or self._matches_process(executable, executable_name)
+                                or exe_stem not in editor_exes
+                            ):
+                                is_match = True
                         elif executable_name:
                             if self._matches_process(executable, executable_name):
                                 is_match = True

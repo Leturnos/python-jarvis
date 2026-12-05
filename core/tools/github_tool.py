@@ -77,6 +77,9 @@ class GitHubTool(BaseTool):
         self, cmd: list[str], workspace: Path, timeout: float = 15.0
     ) -> subprocess.CompletedProcess[str]:
         env = {**os.environ, "NO_COLOR": "1"}
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        )
         return subprocess.run(
             cmd,
             cwd=workspace,
@@ -88,6 +91,7 @@ class GitHubTool(BaseTool):
             timeout=timeout,
             check=True,
             env=env,
+            creationflags=creationflags,
         )
 
     def _gh_pr_list(self, workspace: Path, limit: int) -> dict[str, Any]:
@@ -127,7 +131,7 @@ class GitHubTool(BaseTool):
             "pr",
             "status",
             "--json",
-            "currentBranch,createdBy,needsReview",
+            "number,title,state,url,headRefName,isDraft,reviewDecision",
         ]
         try:
             proc = self._run_gh(cmd, workspace)

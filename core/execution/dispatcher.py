@@ -882,7 +882,7 @@ class ActionDispatcher:
         if not resolved_plan:
             logger.warning("Failed to resolve media plan.")
             self.tts_engine.speak("Desculpe, não consegui preparar a mídia.")
-            return True
+            return False
 
         plan = ExecutionPlan(
             intent=action_json.get("action", "media"),
@@ -913,8 +913,7 @@ class ActionDispatcher:
                 )
             )
 
-        self.handle_plan(plan)
-        return True
+        return self.handle_plan(plan)
 
     def handle_local_media_command(self, intent_name: str) -> bool:
         """Executes instantaneous OS-level media control commands without LLM."""

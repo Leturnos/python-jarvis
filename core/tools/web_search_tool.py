@@ -13,6 +13,7 @@ from core.execution.execution_plan import RiskLevel
 from core.infra.config import config
 from core.infra.keyring_manager import KeyringManager
 from core.infra.logger_config import logger
+from core.infra.network import get_ssl_context
 from core.shared.paths import get_app_root
 from core.tools.base import BaseTool
 
@@ -119,7 +120,9 @@ class WebSearchTool(BaseTool):
             method="POST",
         )
 
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with urllib.request.urlopen(
+            req, timeout=self.timeout, context=get_ssl_context()
+        ) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
         raw_results = data.get("results", [])
@@ -149,7 +152,9 @@ class WebSearchTool(BaseTool):
         )
 
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(
+                req, timeout=self.timeout, context=get_ssl_context()
+            ) as resp:
                 raw_text = resp.read().decode("utf-8", errors="replace")
                 parsed = json.loads(raw_text) if raw_text.strip() else {}
                 data = parsed if isinstance(parsed, dict) else {}
@@ -206,7 +211,9 @@ class WebSearchTool(BaseTool):
             },
         )
 
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        with urllib.request.urlopen(
+            req, timeout=self.timeout, context=get_ssl_context()
+        ) as resp:
             html_raw = resp.read().decode("utf-8", errors="replace")
 
         # Robust block-based parsing for DuckDuckGo HTML results

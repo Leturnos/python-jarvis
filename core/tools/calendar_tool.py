@@ -1,16 +1,17 @@
 import ipaddress
 import re
+import socket
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from core.execution.execution_plan import RiskLevel
 from core.infra.config import config
 from core.infra.logger_config import logger
-from core.infra.network import get_ssl_context
+from core.infra.network import build_validated_https_opener, get_ssl_context
 from core.security.path_guard import PathGuard
 from core.shared.errors import SecurityError
 from core.tools.base import BaseTool
@@ -103,7 +104,8 @@ class CalendarTool(BaseTool):
         limit: int = 5,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        target_url = ics_url.strip() or self.ics_url
+        # Prefer configured/overridden calendar URL over LLM-supplied ics_url
+        target_url = self.ics_url or ics_url.strip()
         if not target_url:
             return {
                 "success": False,
@@ -164,11 +166,41 @@ class CalendarTool(BaseTool):
 
         try:
             ip = ipaddress.ip_address(host)
-            if ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_private:
-                return False
+            return (
+                ip.is_global
+                and not ip.is_loopback
+                and not ip.is_link_local
+                and not ip.is_reserved
+                and not ip.is_private
+                and not ip.is_multicast
+            )
         except ValueError:
-            # Valid domain name
             pass
+
+        try:
+            port = parsed.port or (443 if scheme == "https" else 80)
+            addr_infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+        except OSError:
+            return False
+
+        if not addr_infos:
+            return False
+
+        for info in addr_infos:
+            addr_str = str(info[4][0]).split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr_str)
+            except ValueError:
+                return False
+            if (
+                not resolved_ip.is_global
+                or resolved_ip.is_loopback
+                or resolved_ip.is_link_local
+                or resolved_ip.is_reserved
+                or resolved_ip.is_private
+                or resolved_ip.is_multicast
+            ):
+                return False
 
         return True
 
@@ -185,9 +217,40 @@ class CalendarTool(BaseTool):
                 clean_source,
                 headers={"User-Agent": "Jarvis-Calendar/1.0 (Windows NT 10.0)"},
             )
-            ctx = get_ssl_context()
-            with urllib.request.urlopen(req, timeout=self.timeout, context=ctx) as resp:
-                content_bytes = resp.read()
+            max_bytes = 5 * 1024 * 1024
+            if clean_source.startswith("https://"):
+                opener = build_validated_https_opener(
+                    self._is_safe_url, max_redirects=5
+                )
+            else:
+
+                class _CalendarRedirectHandler(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(
+                        self,
+                        r: urllib.request.Request,
+                        fp: Any,
+                        code: int,
+                        msg: str,
+                        headers: Any,
+                        newurl: str,
+                    ) -> urllib.request.Request | None:
+                        if not CalendarTool._is_safe_url(newurl):
+                            raise SecurityError(
+                                f"Redirect bloqueado para URL insegura: {newurl}"
+                            )
+                        return super().redirect_request(
+                            r, fp, code, msg, headers, newurl
+                        )
+
+                opener = urllib.request.build_opener(
+                    _CalendarRedirectHandler(),
+                    urllib.request.HTTPSHandler(context=get_ssl_context()),
+                )
+
+            with opener.open(req, timeout=self.timeout) as resp:
+                content_bytes = resp.read(max_bytes + 1)
+                if len(content_bytes) > max_bytes:
+                    raise ValueError("Arquivo .ics excede o limite de 5 MB.")
                 return str(content_bytes.decode("utf-8", errors="replace"))
 
         # Local file path validation via PathGuard
@@ -275,9 +338,7 @@ class CalendarTool(BaseTool):
         # Format: YYYYMMDDTHHMMSSZ (UTC)
         if clean.endswith("Z"):
             try:
-                dt_utc = datetime.strptime(clean, "%Y%m%dT%H%M%SZ").replace(
-                    tzinfo=ZoneInfo("UTC")
-                )
+                dt_utc = datetime.strptime(clean, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
                 return dt_utc.astimezone(local_tz)
             except Exception:
                 pass

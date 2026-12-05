@@ -101,6 +101,9 @@ class ScopedGitTool(BaseTool):
         check: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        )
         return subprocess.run(
             cmd,
             cwd=workspace,
@@ -112,6 +115,7 @@ class ScopedGitTool(BaseTool):
             timeout=timeout,
             check=check,
             env=env,
+            creationflags=creationflags,
         )
 
     def _git_status(self, workspace: Path) -> dict[str, Any]:

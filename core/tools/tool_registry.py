@@ -54,10 +54,19 @@ class ToolRegistry:
             logger.warning(f"Attempted to execute unregistered tool: '{name}'")
             return {"success": False, "error": f"Tool '{name}' not found."}
 
-        logger.info(f"Executing tool '{name}' with params: {kwargs}")
+        safe_params = {
+            k: ("***" if k in {"content", "ics_url", "message"} else v)
+            for k, v in kwargs.items()
+        }
+        logger.info(f"Executing tool '{name}' with params: {safe_params}")
         try:
             result = tool.execute(**kwargs)
-            history_manager.log_metric(f"tool_exec_{name}_success", 1.0)
+            metric_suffix = (
+                "success"
+                if isinstance(result, dict) and result.get("success", False)
+                else "error"
+            )
+            history_manager.log_metric(f"tool_exec_{name}_{metric_suffix}", 1.0)
             return result
         except Exception as e:
             logger.error(f"Error executing tool '{name}': {e}", exc_info=True)

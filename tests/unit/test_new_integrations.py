@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import psutil
+import pytest
 
 from core.tools.calendar_tool import CalendarTool
 from core.tools.clipboard_tool import ClipboardTool
@@ -359,7 +360,9 @@ END:VCALENDAR
         assert len(tomorrow_filtered) == 1
         assert tomorrow_filtered[0].summary == "Review com Cliente"
 
-    def test_calendar_ssrf_protection(self) -> None:
+    def test_calendar_ssrf_protection(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import socket
+
         assert (
             CalendarTool._is_safe_url("http://169.254.169.254/latest/meta-data")
             is False
@@ -367,6 +370,10 @@ END:VCALENDAR
         assert CalendarTool._is_safe_url("http://localhost:8000/cal.ics") is False
         assert CalendarTool._is_safe_url("http://127.0.0.1:5000/cal.ics") is False
         assert CalendarTool._is_safe_url("file:///etc/passwd") is False
+        monkeypatch.setattr(
+            "socket.getaddrinfo",
+            lambda *a, **k: [(socket.AF_INET, 1, 6, "", ("142.250.79.14", 443))],
+        )
         assert (
             CalendarTool._is_safe_url(
                 "https://calendar.google.com/calendar/ical/user/basic.ics"
@@ -586,3 +593,53 @@ class TestToolsAdditionalCoverage:
         assert res["success"] is True
         assert res["content"] == ""
         assert "vazia" in res["message"].lower()
+
+
+def test_calendar_tool_parses_utc_z_timestamps_accurately_on_windows() -> None:
+    import datetime as dt_mod
+
+    dt = CalendarTool(ics_url="")._parse_ics_datetime("20261203T150000Z")
+    assert dt is not None and dt.astimezone(dt_mod.UTC).hour == 15
+
+
+def test_calendar_tool_rejects_dns_ssrf(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *a, **k: [(socket.AF_INET, 1, 6, "", ("127.0.0.1", 443))],
+    )
+    assert CalendarTool(ics_url="")._is_safe_url("https://localtest.me/a.ics") is False
+
+
+def test_calendar_tool_ignores_llm_ics_url_override_when_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_urls: list[str] = []
+    tool = CalendarTool(ics_url="https://calendar.example.com/private.ics")
+    monkeypatch.setattr(
+        tool,
+        "_fetch_ics_content",
+        lambda url: seen_urls.append(url) or "BEGIN:VCALENDAR\nEND:VCALENDAR",
+    )
+    tool.execute(action="today", ics_url="https://evil.example.com/exfil.ics")
+    assert seen_urls == ["https://calendar.example.com/private.ics"]
+
+
+def test_github_tool_pr_status_uses_valid_gh_json_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from core.security.path_guard import PathGuard
+    from core.tools.github_tool import GitHubTool
+
+    seen: list[list[str]] = []
+    monkeypatch.setattr(
+        GitHubTool,
+        "_run_gh",
+        lambda self, cmd, ws, timeout=15.0: seen.append(cmd) or MagicMock(stdout="{}"),
+    )
+    GitHubTool(PathGuard([str(tmp_path)])).execute(
+        action="pr_status", workspace=str(tmp_path)
+    )
+    assert "currentBranch" not in seen[0][-1]
+    assert "number" in seen[0][-1]
