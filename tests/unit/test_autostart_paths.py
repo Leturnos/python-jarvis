@@ -5,7 +5,7 @@ from core.cache.sqlite_cache import SQLiteLLMCache
 from core.media.providers.spotify import SpotifyProvider
 from core.plugins.macro_manager import MacroManager
 from core.plugins.plugin_manager import PluginManager
-from core.shared.paths import get_app_root
+from core.shared.paths import get_app_root, get_user_plugins_dir
 from core.shared.sqlite_base import SQLiteBase
 
 
@@ -52,9 +52,10 @@ def test_macro_manager_resolves_against_app_root_when_cwd_is_arbitrary(
     monkeypatch.chdir(fake_system32)
 
     mm = MacroManager()
-    expected_macros_path = str(get_app_root() / "plugins" / "macros.yaml")
+    expected_macros_path = str(get_user_plugins_dir() / "macros.yaml")
     assert mm.macros_path == expected_macros_path
     assert not (fake_system32 / "plugins").exists()
+    assert not (fake_system32 / "custom_plugins").exists()
 
 
 def test_macro_manager_custom_paths(tmp_path, monkeypatch):

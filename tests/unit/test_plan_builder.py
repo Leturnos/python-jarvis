@@ -62,3 +62,55 @@ def test_plan_builder_honors_risk_level_in_warp_and_fails_closed():
         {"intent": "sys", "commands": ["echo hi"], "risk_level": "unknown_risk"}
     )
     assert sys_plan.global_risk == RiskLevel.HIGH
+
+
+def test_build_plugin_plan_accepts_canonical_and_steptype_aliases():
+    from unittest.mock import patch
+
+    from core.execution.execution_plan import StepType
+
+    builder = PlanBuilder({})
+    actions = [
+        {"type": "open_app", "target": "code"},
+        {"type": "command", "command": "echo 1"},
+        {"type": "hotkey", "keys": ["ctrl", "c"]},
+        {"type": "write", "text": "hello"},
+        {"type": "navigate", "target": "C:\\temp"},
+        {"type": "focus_window", "target": "Spotify"},
+    ]
+    with patch(
+        "core.plugins.plugin_manager.plugin_manager.get_actions_for_intent",
+        return_value=actions,
+    ):
+        plan = builder.build_plugin_plan(
+            {"intent": "alias_macro", "risk_level": "safe"}
+        )
+
+    assert [s.type for s in plan.steps] == [
+        StepType.OPEN_APP,
+        StepType.COMMAND,
+        StepType.HOTKEY,
+        StepType.WRITE,
+        StepType.NAVIGATE,
+        StepType.FOCUS_WINDOW,
+    ]
+    assert plan.steps[0].payload["target"] == "code"
+    assert plan.steps[1].payload["command"] == "echo 1"
+    assert plan.steps[2].payload["keys"] == ["ctrl", "c"]
+    assert plan.steps[3].payload["text"] == "hello"
+    assert plan.steps[4].payload["target"] == "C:\\temp"
+    assert plan.steps[5].payload["target"] == "Spotify"
+
+
+def test_build_plugin_plan_rejects_unknown_action_type():
+    from unittest.mock import patch
+
+    builder = PlanBuilder({})
+    with (
+        patch(
+            "core.plugins.plugin_manager.plugin_manager.get_actions_for_intent",
+            return_value=[{"type": "unknown_action"}],
+        ),
+        pytest.raises(BusinessError),
+    ):
+        builder.build_plugin_plan({"intent": "bad_plugin"})

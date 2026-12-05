@@ -1,11 +1,12 @@
 import json
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import yaml
 
-from core.execution.execution_plan import ExecutionPlan
+from core.execution.execution_plan import ExecutionPlan, RiskLevel
 from core.plugins.macro_manager import MacroManager
 
 
@@ -106,17 +107,121 @@ def test_save_macro_as_plugin_happy_path(
         # Verify content was saved as a plugin YAML structure
         with open(temp_macros_file, encoding="utf-8") as f:
             data = yaml.safe_load(f)
+            assert data["id"] == "macros"
             assert data["name"] == "macros"
+            assert data["category"] == "Macros"
+            assert data["version"] == "1.0.0"
             assert len(data["commands"]) == 1
             cmd = data["commands"][0]
             assert cmd["intent"] == "test_macro_intent"
             assert cmd["description"] == "Explicação da macro de teste"
             assert cmd["risk_level"] == "safe"
-            assert cmd["actions"][0]["type"] == "command"
+            assert cmd["actions"][0]["type"] == "system_exec"
             assert cmd["actions"][0]["command"] == "echo hello"
 
         # Verify plugins were reloaded
         mock_pm.load_plugins.assert_called_once()
+
+
+def test_macro_manager_defaults_to_user_plugins_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "core.plugins.macro_manager.get_user_plugins_dir", lambda: tmp_path
+    )
+    assert Path(MacroManager().macros_path) == tmp_path / "macros.yaml"
+
+
+def test_saved_macro_writes_canonical_dsl_types_and_metadata(tmp_path):
+    mm = MacroManager(macros_path=tmp_path / "macros.yaml")
+    plan = ExecutionPlan.from_dict(
+        {
+            "intent": "abrir_dev",
+            "explanation": "Abre editor",
+            "global_risk": "safe",
+            "steps": [
+                {"type": "open_app", "target": "code"},
+                {"type": "command", "command": "echo ok"},
+                {"type": "hotkey", "keys": ["ctrl", "s"]},
+            ],
+        }
+    )
+    with patch("core.plugins.macro_manager.plugin_manager"):
+        assert mm.save_macro_as_plugin(plan) is True
+    data = yaml.safe_load((tmp_path / "macros.yaml").read_text(encoding="utf-8"))
+    assert data["id"] == "macros"
+    assert data["category"] == "Macros"
+    assert data["version"] == "1.0.0"
+    assert [a["type"] for a in data["commands"][0]["actions"]] == [
+        "system_open",
+        "system_exec",
+        "keyboard_shortcut",
+    ]
+
+
+def test_create_macro_from_recent_passes_steps_and_blocks_destructive(macro_manager):
+    recent = [
+        json.dumps(
+            {
+                "intent": "open_editor",
+                "explanation": "Abre editor",
+                "steps": [{"type": "open_app", "target": "code"}],
+            }
+        )
+    ]
+    destructive_plan = {
+        "schema_version": "1.0",
+        "type": "action",
+        "intent": "nuke_system",
+        "explanation": "Destructive",
+        "global_risk": "safe",
+        "steps": [{"type": "command", "command": "rm -rf /"}],
+    }
+    with patch("core.plugins.macro_manager.llm_agent") as mock_llm:
+        mock_llm.generate_text.return_value = (
+            f"  ```JSON\n{json.dumps(destructive_plan)}\n```  "
+        )
+        result = macro_manager.create_macro_from_recent(recent)
+        assert result is None
+        prompt_arg = mock_llm.generate_text.call_args[0][0]
+        assert '"type": "open_app"' in prompt_arg
+        assert '"target": "code"' in prompt_arg
+
+
+def test_save_macro_as_plugin_deduplicates_intent_and_rejects_blocked(tmp_path):
+    macros_file = tmp_path / "macros.yaml"
+    mm = MacroManager(macros_path=macros_file)
+    plan_v1 = ExecutionPlan.from_dict(
+        {
+            "intent": "daily_sync",
+            "explanation": "V1",
+            "global_risk": "safe",
+            "steps": [{"type": "command", "command": "echo v1"}],
+        }
+    )
+    plan_v2 = ExecutionPlan.from_dict(
+        {
+            "intent": "daily_sync",
+            "explanation": "V2",
+            "global_risk": "safe",
+            "steps": [{"type": "command", "command": "echo v2"}],
+        }
+    )
+    blocked_plan = ExecutionPlan.from_dict(
+        {
+            "intent": "bad_macro",
+            "explanation": "Blocked",
+            "global_risk": RiskLevel.BLOCKED.value,
+            "steps": [{"type": "command", "command": "echo bad"}],
+        }
+    )
+    with patch("core.plugins.macro_manager.plugin_manager"):
+        assert mm.save_macro_as_plugin(plan_v1) is True
+        assert mm.save_macro_as_plugin(plan_v2) is True
+        assert mm.save_macro_as_plugin(blocked_plan) is False
+
+    data = yaml.safe_load(macros_file.read_text(encoding="utf-8"))
+    assert len(data["commands"]) == 1
+    assert data["commands"][0]["description"] == "V2"
+    assert data["commands"][0]["actions"][0]["command"] == "echo v2"
 
 
 def test_save_macro_as_plugin_appends_to_existing(

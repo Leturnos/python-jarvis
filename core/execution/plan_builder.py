@@ -209,7 +209,7 @@ class PlanBuilder:
         steps = []
         for action in actions:
             a_type = action.get("type")
-            if a_type == "system_open":
+            if a_type in ("system_open", "open_app"):
                 target_val = action.get("target")
                 payload: dict[str, Any] = {
                     "target": str(target_val) if target_val is not None else ""
@@ -240,7 +240,7 @@ class PlanBuilder:
                         step_risk=risk_level,
                     )
                 )
-            elif a_type == "keyboard_shortcut":
+            elif a_type in ("keyboard_shortcut", "hotkey"):
                 raw_keys = action.get("keys", [])
                 keys = (
                     [str(k) for k in raw_keys if k is not None]
@@ -265,8 +265,7 @@ class PlanBuilder:
                         step_risk=risk_level,
                     )
                 )
-            # execute system command step
-            elif a_type == "system_exec":
+            elif a_type in ("system_exec", "command"):
                 cmd_val = action.get("command")
                 steps.append(
                     ExecutionStep(
@@ -277,6 +276,39 @@ class PlanBuilder:
                         step_risk=risk_level,
                     )
                 )
+            elif a_type == "write":
+                text_val = action.get("text")
+                steps.append(
+                    ExecutionStep(
+                        type=StepType.WRITE,
+                        payload={"text": str(text_val) if text_val is not None else ""},
+                        step_risk=risk_level,
+                    )
+                )
+            elif a_type == "navigate":
+                target_val = action.get("target")
+                steps.append(
+                    ExecutionStep(
+                        type=StepType.NAVIGATE,
+                        payload={
+                            "target": str(target_val) if target_val is not None else ""
+                        },
+                        step_risk=risk_level,
+                    )
+                )
+            elif a_type == "focus_window":
+                target_val = action.get("target")
+                steps.append(
+                    ExecutionStep(
+                        type=StepType.FOCUS_WINDOW,
+                        payload={
+                            "target": str(target_val) if target_val is not None else ""
+                        },
+                        step_risk=risk_level,
+                    )
+                )
+            else:
+                raise BusinessError(f"Unsupported plugin action type '{a_type}'.")
 
         if steps and all(is_action_trusted(step, self.config) for step in steps):
             risk_level = RiskLevel.SAFE

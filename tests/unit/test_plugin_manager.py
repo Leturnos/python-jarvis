@@ -574,3 +574,114 @@ def test_restore_default_plugin_also_clears_broken_override_file(tmp_path):
         assert pm.available_plugins["devtools"]["override_error"] is None
         assert pm.available_plugins["devtools"]["can_restore_default"] is False
         assert pm.plugin_load_errors == []
+
+
+def test_invalid_action_type_in_user_override_falls_back_to_builtin(tmp_path):
+    builtin, user = tmp_path / "builtin", tmp_path / "user"
+    builtin.mkdir()
+    user.mkdir()
+    (builtin / "p.yaml").write_text(
+        'id: "p"\ncommands:\n  - intent: "ok"\n    actions:\n      - type: "wait"\n        duration: 0.1\n',
+        encoding="utf-8",
+    )
+    (user / "p.yaml").write_text(
+        'id: "p"\ncommands:\n  - intent: "bad"\n    actions:\n      - type: "typo_action"\n',
+        encoding="utf-8",
+    )
+    with patch("core.plugins.plugin_manager.config", {"plugins": {}}):
+        pm = PluginManager(plugins_dir=builtin, user_plugins_dir=user)
+    assert "ok" in pm.intents and "bad" not in pm.intents
+    assert pm.available_plugins["p"]["override_error"] is not None
+
+
+def test_invalid_risk_level_in_user_override_falls_back_to_builtin(tmp_path):
+    builtin, user = tmp_path / "builtin", tmp_path / "user"
+    builtin.mkdir()
+    user.mkdir()
+    (builtin / "p.yaml").write_text(
+        'id: "p"\ncommands:\n  - intent: "ok"\n    risk_level: "safe"\n    actions:\n      - type: "wait"\n        duration: 0.1\n',
+        encoding="utf-8",
+    )
+    (user / "p.yaml").write_text(
+        'id: "p"\ncommands:\n  - intent: "bad_risk"\n    risk_level: "ultra_invalid"\n    actions:\n      - type: "wait"\n        duration: 0.1\n',
+        encoding="utf-8",
+    )
+    with patch("core.plugins.plugin_manager.config", {"plugins": {}}):
+        pm = PluginManager(plugins_dir=builtin, user_plugins_dir=user)
+    assert "ok" in pm.intents and "bad_risk" not in pm.intents
+    assert pm.available_plugins["p"]["override_error"] is not None
+
+
+def test_empty_and_secret_env_vars_are_not_expanded(tmp_path, monkeypatch):
+    monkeypatch.setenv("WARP_PATH", "")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-value")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret_value")
+    monkeypatch.setenv("MY_APP_PATH", "C:\\Apps\\Tool.exe")
+    (tmp_path / "env_test.yaml").write_text(
+        'id: "env_test"\ncommands:\n'
+        '  - intent: "empty_var"\n'
+        "    actions:\n"
+        '      - type: "system_open"\n'
+        '        target: "${WARP_PATH}"\n'
+        '  - intent: "secret_braced"\n'
+        "    actions:\n"
+        '      - type: "system_open"\n'
+        '        target: "https://example.com?k=${OPENAI_API_KEY}"\n'
+        '  - intent: "secret_percent"\n'
+        "    actions:\n"
+        '      - type: "system_exec"\n'
+        '        command: "echo %GITHUB_TOKEN%"\n'
+        '  - intent: "valid_var"\n'
+        "    actions:\n"
+        '      - type: "system_open"\n'
+        '        target: "${MY_APP_PATH}"\n',
+        encoding="utf-8",
+    )
+    with patch("core.plugins.plugin_manager.config", {"plugins": {}}):
+        pm = PluginManager(tmp_path)
+    assert "empty_var" not in pm.intents
+    assert "secret_braced" not in pm.intents
+    assert pm.intents["valid_var"]["actions"][0]["target"] == "C:\\Apps\\Tool.exe"
+    assert (
+        pm.intents["secret_percent"]["actions"][0]["command"] == "echo %GITHUB_TOKEN%"
+    )
+    assert "WARP_PATH" in pm.available_plugins["env_test"]["missing_env"]
+    assert "OPENAI_API_KEY" in pm.available_plugins["env_test"]["missing_env"]
+
+
+def test_plugin_manager_uses_rlock_for_concurrent_reloads_and_reads(tmp_path):
+    import threading
+
+    (tmp_path / "p.yaml").write_text(
+        'id: "p"\ncommands:\n  - intent: "ping"\n    actions:\n      - type: "wait"\n        duration: 0.1\n',
+        encoding="utf-8",
+    )
+    with patch("core.plugins.plugin_manager.config", {"plugins": {}}):
+        pm = PluginManager(tmp_path)
+        assert isinstance(pm._lock, type(threading.RLock()))
+
+        errors: list[Exception] = []
+
+        def _reloader() -> None:
+            try:
+                for _ in range(10):
+                    pm.load_plugins()
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def _reader() -> None:
+            try:
+                for _ in range(20):
+                    intents = pm.get_intents()
+                    assert len(intents) == 1
+                    assert pm.get_actions_for_intent("ping") is not None
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_reloader)
+        t2 = threading.Thread(target=_reader)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        assert errors == []
