@@ -95,15 +95,15 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
+    # Keep unittest (imported unguarded by numpy.testing via openwakeword->sklearn->scipy)
+    # and litellm.proxy (imported unguarded by litellm.main); only litellm/proxy data files are filtered above.
     excludes=[
         'pytest',
         '_pytest',
         'mypy',
         'tkinter',
-        'unittest',
         'botocore',
         'boto3',
-        'litellm.proxy',
         'ruff',
         'pre_commit',
         'PyInstaller',

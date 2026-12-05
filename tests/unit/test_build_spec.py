@@ -382,21 +382,37 @@ def test_jarvis_spec_uses_allowlisted_resources_and_excludes_test_tools():
     assert "('resources/*.png', 'resources')" in spec_text
     assert "('resources/*.qss', 'resources')" in spec_text
     assert "('plugins/*.yaml', 'plugins')" in spec_text
-    for excluded in (
-        "'pytest'",
-        "'_pytest'",
-        "'mypy'",
-        "'tkinter'",
-        "'unittest'",
-        "'botocore'",
-        "'boto3'",
-        "'litellm.proxy'",
-        "'ruff'",
-        "'pre_commit'",
-        "'PyInstaller'",
-        "'setuptools'",
-    ):
-        assert excluded in spec_text
+
+    tree = ast.parse(spec_text, filename="jarvis.spec")
+    analysis_excludes: list[str] | None = None
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "Analysis"
+        ):
+            for kw in node.keywords:
+                if kw.arg == "excludes":
+                    analysis_excludes = ast.literal_eval(kw.value)
+                    break
+
+    assert analysis_excludes is not None
+    expected_safe_excludes = {
+        "pytest",
+        "_pytest",
+        "mypy",
+        "tkinter",
+        "botocore",
+        "boto3",
+        "ruff",
+        "pre_commit",
+        "PyInstaller",
+        "setuptools",
+    }
+    assert expected_safe_excludes.issubset(set(analysis_excludes))
+    assert "unittest" not in analysis_excludes
+    assert "litellm.proxy" not in analysis_excludes
+
     assert "'litellm.providers'" not in spec_text
     assert "'pyqtdarktheme'" not in spec_text
     assert "litellm/proxy" in spec_text
