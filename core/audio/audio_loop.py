@@ -150,7 +150,9 @@ class AudioLoopManager:
             f"Windows default microphone changed: {old_default!r} -> {new_default!r}. "
             "Re-initializing audio stream..."
         )
-        self.pa, self.stream = safe_reset_audio(self.pa, self.stream)
+        self.pa, self.stream = safe_reset_audio(
+            self.pa, self.stream, config=self.config
+        )
         self.dispatcher.audio_stream = self.stream
         self._reset_signal_tracking()
         self.active_device_name = (
@@ -242,7 +244,9 @@ class AudioLoopManager:
                 return None, 0.0
             logger.error(f"Microphone stream error: {e}. Resetting...")
             self.ui.update(status="Resetting Mic...")
-            self.pa, self.stream = safe_reset_audio(self.pa, self.stream)
+            self.pa, self.stream = safe_reset_audio(
+                self.pa, self.stream, config=self.config
+            )
             self.dispatcher.audio_stream = self.stream
             self._reset_signal_tracking()
             self._last_wavein_devices = get_live_wavein_devices()
@@ -274,7 +278,7 @@ class AudioLoopManager:
             return False
 
         if pcm is not None and len(pcm) > 0:
-            is_digital_silence = int(np.max(np.abs(pcm))) <= 1
+            is_digital_silence = int(np.max(np.abs(pcm.astype(np.int32)))) <= 1
         else:
             is_digital_silence = rms == 0.0
 
@@ -310,7 +314,9 @@ class AudioLoopManager:
                 "Dead silence (0.0 RMS) detected! Self-healing audio stream..."
             )
             self.ui.update(status="Self-Healing...")
-            self.pa, self.stream = safe_reset_audio(self.pa, self.stream)
+            self.pa, self.stream = safe_reset_audio(
+                self.pa, self.stream, config=self.config
+            )
             self.dispatcher.audio_stream = self.stream
             self.consecutive_zero_rms = 0
             self._self_healed_this_silence_episode = True
@@ -371,11 +377,17 @@ class AudioLoopManager:
     def cleanup(self) -> None:
         """Safely stops and releases PyAudio resources."""
         logger.info("Cleaning up AudioLoopManager...")
-        try:
-            if self.stream is not None:
+        if self.stream is not None:
+            try:
                 self.stream.stop_stream()
+            except Exception as e:
+                logger.debug(f"Error stopping audio stream: {e}")
+            try:
                 self.stream.close()
-            if self.pa is not None:
+            except Exception as e:
+                logger.debug(f"Error closing audio stream: {e}")
+        if self.pa is not None:
+            try:
                 terminate_pyaudio(self.pa)
-        except Exception as e:
-            logger.debug(f"Error terminating PyAudio: {e}")
+            except Exception as e:
+                logger.debug(f"Error terminating PyAudio: {e}")

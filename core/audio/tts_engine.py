@@ -63,7 +63,7 @@ class TTSEngine:
         self.last_spoken_time = 0.0
         self.last_enqueued_time = 0.0
         self.is_speaking = False
-        self._speech_queue: queue.Queue[str] = queue.Queue()
+        self._speech_queue: queue.Queue[tuple[int, str, str | None]] = queue.Queue()
         self._playback_queue: queue.Queue[_PreparedUtterance] = queue.Queue(maxsize=2)
         self._stop_tts = threading.Event()
         self._abort_current = threading.Event()
@@ -119,14 +119,18 @@ class TTSEngine:
             if cached is not None:
                 return cached
 
+        t0 = time.perf_counter()
+        instance = Piper(model_path=onnx_path, config_path=json_path)
+        load_ms = (time.perf_counter() - t0) * 1000.0
+
+        with self._cache_lock:
+            cached = self._piper_cache.get(model_key)
+            if cached is not None:
+                return cached
             # Evict inactive ONNX sessions from RAM while leaving files on disk intact
             if self._piper_cache:
                 self._piper_cache.clear()
                 gc.collect()
-
-            t0 = time.perf_counter()
-            instance = Piper(model_path=onnx_path, config_path=json_path)
-            load_ms = (time.perf_counter() - t0) * 1000.0
             logger.info(f"Loaded Piper ONNX model '{model_key}' in {load_ms:.0f}ms.")
             self._piper_cache[model_key] = instance
             return instance
@@ -523,14 +527,20 @@ class TTSEngine:
         except Exception as e:
             logger.debug(f"Default SAPI5 voice will be used: {e}")
 
-    def _prepare_utterance(self, text: str, generation: int) -> _PreparedUtterance:
+    def _prepare_utterance(
+        self,
+        text: str,
+        generation: int,
+        voice_override: str | None = None,
+    ) -> _PreparedUtterance:
         """Synthesizes neural PCM (if active voice is neural) and measures synthesis latency."""
         raw_tts = self.config.get("tts") if isinstance(self.config, dict) else {}
         tts_conf = raw_tts if isinstance(raw_tts, dict) else {}
         rate = int(tts_conf.get("rate", DEFAULT_TTS_RATE))
         volume = int(tts_conf.get("volume", DEFAULT_TTS_VOLUME))
         active_voice_id = str(
-            self._preview_voice_override
+            voice_override
+            or self._preview_voice_override
             or tts_conf.get("active_voice_id", DEFAULT_VOICE_ID)
         )
 
@@ -600,9 +610,22 @@ class TTSEngine:
                 pcm_int16, sample_rate = item.synth
                 self._play_pcm_int16(pcm_int16, sample_rate, pa=pa, drain=drain)
             else:
+                if voice is None:
+                    logger.warning(
+                        "SAPI5 voice unavailable; skipping fallback speech item."
+                    )
+                    return
                 voice.Rate = item.rate
                 voice.Volume = item.volume
-                voice.Speak(item.text, 0)
+                voice.Speak(item.text, 1)
+                while not self._stop_tts.is_set() and not self._abort_current.is_set():
+                    if voice.WaitUntilDone(50):
+                        break
+                if self._abort_current.is_set() or self._stop_tts.is_set():
+                    try:
+                        voice.Speak("", 3)
+                    except Exception:
+                        pass
         finally:
             self.is_speaking = False
 
@@ -614,13 +637,29 @@ class TTSEngine:
 
         while not self._stop_tts.is_set():
             try:
-                text = self._speech_queue.get(timeout=Timing.UI_STABILIZATION_LONG)
+                raw_item = self._speech_queue.get(timeout=Timing.UI_STABILIZATION_LONG)
+                if isinstance(raw_item, tuple):
+                    item_generation, text, voice_override = raw_item
+                else:
+                    item_generation = None
+                    text = str(raw_item)
+                    voice_override = None
+
                 with self._speech_state_lock:
                     self._queued_count = max(0, self._queued_count - 1)
+                    generation = (
+                        self._queue_generation
+                        if item_generation is None
+                        else item_generation
+                    )
+                    if generation != self._queue_generation:
+                        self._speech_queue.task_done()
+                        continue
                     self._active_utterance = True
-                    generation = self._queue_generation
                 try:
-                    item = self._prepare_utterance(text, generation)
+                    item = self._prepare_utterance(
+                        text, generation, voice_override=voice_override
+                    )
 
                     enqueued = False
                     while not self._stop_tts.is_set():
@@ -656,9 +695,11 @@ class TTSEngine:
     def _playback_worker(self) -> None:
         """Consumer thread: plays pre-synthesized utterances continuously without synth gaps."""
         pa = None
+        voice = None
+        co_initialized = False
         try:
             pythoncom.CoInitialize()
-            voice = win32com.client.Dispatch("SAPI.SpVoice")
+            co_initialized = True
             raw_tts_init = (
                 self.config.get("tts") if isinstance(self.config, dict) else {}
             )
@@ -667,18 +708,26 @@ class TTSEngine:
                 tts_init.get("voice_keyword", DEFAULT_SAPI5_VOICE)
                 or DEFAULT_SAPI5_VOICE
             ).lower()
-            self._configure_sapi_voice(voice, voice_keyword)
-
             try:
-                pa = create_pyaudio()
+                voice = win32com.client.Dispatch("SAPI.SpVoice")
+                self._configure_sapi_voice(voice, voice_keyword)
             except Exception as e:
-                logger.debug(f"PyAudio unavailable in TTS playback worker: {e}")
+                voice = None
+                logger.warning(f"SAPI5 unavailable in TTS playback worker: {e}")
 
             while not self._stop_tts.is_set():
                 try:
                     item = self._playback_queue.get(
                         timeout=Timing.UI_STABILIZATION_LONG
                     )
+                    if pa is None and item.synth is not None:
+                        try:
+                            pa = create_pyaudio()
+                        except Exception as e:
+                            pa = None
+                            logger.debug(
+                                f"PyAudio unavailable in TTS playback worker: {e}"
+                            )
                     with self._speech_state_lock:
                         self._prepared_count = max(0, self._prepared_count - 1)
                         self._active_playback = True
@@ -702,6 +751,13 @@ class TTSEngine:
                         if no_more_pending:
                             self._preview_voice_override = None
                 except queue.Empty:
+                    if pa is not None and not self._has_more_queued_audio():
+                        self._close_output_stream()
+                        try:
+                            terminate_pyaudio(pa)
+                        except Exception:
+                            pass
+                        pa = None
                     continue
                 except Exception as e:
                     self.is_speaking = False
@@ -715,15 +771,20 @@ class TTSEngine:
                     terminate_pyaudio(pa)
                 except Exception:
                     pass
-            pythoncom.CoUninitialize()
+                pa = None
+            voice = None
+            if co_initialized:
+                pythoncom.CoUninitialize()
             logger.info("TTS Playback worker thread finishing.")
 
     def _tts_worker(self) -> None:
         """Synchronous single-thread worker kept for direct unit-test invocation."""
         pa = None
+        voice = None
+        co_initialized = False
         try:
             pythoncom.CoInitialize()
-            voice = win32com.client.Dispatch("SAPI.SpVoice")
+            co_initialized = True
             raw_tts_init = (
                 self.config.get("tts") if isinstance(self.config, dict) else {}
             )
@@ -732,7 +793,12 @@ class TTSEngine:
                 tts_init.get("voice_keyword", DEFAULT_SAPI5_VOICE)
                 or DEFAULT_SAPI5_VOICE
             ).lower()
-            self._configure_sapi_voice(voice, voice_keyword)
+            try:
+                voice = win32com.client.Dispatch("SAPI.SpVoice")
+                self._configure_sapi_voice(voice, voice_keyword)
+            except Exception as e:
+                voice = None
+                logger.warning(f"SAPI5 unavailable in TTS worker: {e}")
 
             try:
                 pa = create_pyaudio()
@@ -743,13 +809,31 @@ class TTSEngine:
 
             while not self._stop_tts.is_set():
                 try:
-                    text = self._speech_queue.get(timeout=Timing.UI_STABILIZATION_LONG)
+                    raw_item = self._speech_queue.get(
+                        timeout=Timing.UI_STABILIZATION_LONG
+                    )
+                    if isinstance(raw_item, tuple):
+                        item_generation, text, voice_override = raw_item
+                    else:
+                        item_generation = None
+                        text = str(raw_item)
+                        voice_override = None
+
                     with self._speech_state_lock:
                         self._queued_count = max(0, self._queued_count - 1)
+                        generation = (
+                            self._queue_generation
+                            if item_generation is None
+                            else item_generation
+                        )
+                        if generation != self._queue_generation:
+                            self._speech_queue.task_done()
+                            continue
                         self._active_utterance = True
-                        generation = self._queue_generation
                     try:
-                        item = self._prepare_utterance(text, generation)
+                        item = self._prepare_utterance(
+                            text, generation, voice_override=voice_override
+                        )
                         if (
                             not self._abort_current.is_set()
                             and not self._stop_tts.is_set()
@@ -781,7 +865,10 @@ class TTSEngine:
                     terminate_pyaudio(pa)
                 except Exception:
                     pass
-            pythoncom.CoUninitialize()
+                pa = None
+            voice = None
+            if co_initialized:
+                pythoncom.CoUninitialize()
             logger.info("TTS Worker thread finishing.")
 
     @staticmethod
@@ -795,10 +882,9 @@ class TTSEngine:
 
     def clear_queue(self) -> None:
         """Empties pending speech and pre-synthesized playback items for immediate interruption."""
-        self._abort_current.set()
-        self._preview_voice_override = None
-
         with self._speech_state_lock:
+            self._abort_current.set()
+            self._preview_voice_override = None
             self._queue_generation += 1
 
             drained_speech = 0
@@ -822,12 +908,15 @@ class TTSEngine:
             self._queued_count = max(0, self._queued_count - drained_speech)
             self._prepared_count = max(0, self._prepared_count - drained_prepared)
 
-    def _enqueue_sentences(self, sentences: list[str]) -> None:
+    def _enqueue_sentences(
+        self, sentences: list[str], voice_override: str | None = None
+    ) -> None:
         """Pushes prepared sentences onto the speech queue while tracking pending count."""
         with self._speech_state_lock:
+            generation = self._queue_generation
             self._queued_count += len(sentences)
-        for s in sentences:
-            self._speech_queue.put(s)
+            for s in sentences:
+                self._speech_queue.put((generation, s, voice_override))
 
     def speak_stream_chunk(self, text: str) -> None:
         """Enqueues a single streamed sentence immediately without duplicate debouncing."""
@@ -870,7 +959,7 @@ class TTSEngine:
         self.last_spoken_text = ""
         sentences = self.split_into_sentences(clean)
         if sentences:
-            self._enqueue_sentences(sentences)
+            self._enqueue_sentences(sentences, voice_override=voice_id)
 
     def stop(self) -> None:
         self._abort_current.set()

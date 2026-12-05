@@ -169,7 +169,7 @@ def test_play_sound_async_uses_playsound_memory_and_falls_back_to_beep():
         wav_arg, flags_arg = mock_play.call_args.args
         assert isinstance(wav_arg, bytes)
         assert wav_arg[:4] == b"RIFF"
-        assert flags_arg == winsound.SND_MEMORY
+        assert flags_arg == (winsound.SND_MEMORY | winsound.SND_NODEFAULT)
         mock_beep.assert_not_called()
 
     with (

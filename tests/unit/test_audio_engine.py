@@ -96,3 +96,38 @@ def test_load_wakeword_model_with_config(mock_model_class, mock_get_paths):
     mock_model_class.assert_called_once_with(
         wakeword_model_paths=["models/custom_word.onnx"]
     )
+
+
+def test_safe_reset_audio_terminates_pa_even_when_stop_stream_raises(monkeypatch):
+    stream = MagicMock()
+    stream.stop_stream.side_effect = OSError(-9999)
+    pa = MagicMock()
+    term_mock = MagicMock()
+    monkeypatch.setattr("core.audio.audio_engine.terminate_pyaudio", term_mock)
+    monkeypatch.setattr(
+        "core.audio.audio_engine.try_open_audio_stream", lambda cfg=None: (None, None)
+    )
+    monkeypatch.setattr("core.audio.audio_engine.time.sleep", lambda _s: None)
+    safe_reset_audio(pa, stream)
+    stream.close.assert_called_once()
+    term_mock.assert_called_once_with(pa)
+
+
+def test_portaudio_lock_helpers_exist_and_delegate():
+    from core.audio.portaudio_lock import (
+        close_pyaudio_stream,
+        enumerate_pyaudio_devices,
+        open_pyaudio_stream,
+    )
+
+    pa = MagicMock()
+    pa.get_device_count.return_value = 1
+    pa.get_device_info_by_index.return_value = {"name": "Mic"}
+    stream = MagicMock()
+    pa.open.return_value = stream
+
+    assert open_pyaudio_stream(pa, rate=16000) is stream
+    assert enumerate_pyaudio_devices(pa) == [(0, {"name": "Mic"})]
+    close_pyaudio_stream(stream)
+    stream.stop_stream.assert_called_once()
+    stream.close.assert_called_once()

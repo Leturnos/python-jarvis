@@ -198,3 +198,54 @@ def test_stt_transcription_with_vad_filter(mock_whisper):
         assert called_kwargs.get("vad_parameters") == {"min_silence_duration_ms": 400}
     finally:
         engine.unload()
+
+
+def test_stt_engine_init_does_not_synchronously_load_whisper_when_lazy_false(
+    monkeypatch,
+):
+    load_mock = MagicMock()
+    monkeypatch.setattr(STTEngine, "load", load_mock)
+    STTEngine(config_dict={"stt": {"lazy_load": False}})
+    load_mock.assert_not_called()
+
+
+def test_stt_engine_transcribe_pins_model_against_unload_and_handles_odd_bytes(
+    mock_whisper,
+):
+    import threading
+
+    started = threading.Event()
+    allow_finish = threading.Event()
+    seg = MagicMock()
+    seg.text = "olá"
+
+    def slow_transcribe(_audio, **_kwargs):
+        started.set()
+        assert allow_finish.wait(timeout=2.0)
+        return ([seg], MagicMock())
+
+    mock_whisper.return_value.transcribe.side_effect = slow_transcribe
+    engine = STTEngine(
+        config_dict={"stt": {"lazy_load": True, "auto_unload_seconds": 0}}
+    )
+    engine.load()
+
+    res_box: list[str] = []
+    # Odd byte length (3 bytes) must not raise ValueError in np.frombuffer
+    t = threading.Thread(
+        target=lambda: res_box.append(engine.transcribe(b"\x01\x02\x03")),
+        daemon=True,
+    )
+    t.start()
+    assert started.wait(timeout=1.0)
+    # Concurrent unload must NOT null out engine.model mid-transcription or wait forever
+    unload_done = threading.Event()
+    t_unload = threading.Thread(
+        target=lambda: (engine.unload(), unload_done.set()),
+        daemon=True,
+    )
+    t_unload.start()
+    allow_finish.set()
+    t.join(timeout=2.0)
+    assert unload_done.wait(timeout=2.0)
+    assert res_box == ["olá"]
