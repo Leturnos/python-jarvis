@@ -204,7 +204,6 @@ def test_lock_screen_aborts_listening(mock_deps):
 def test_lock_screen_cancels_confirming_dry_run(mock_deps):
     controller = JarvisController(**mock_deps)
     state_manager.set_state(JarvisState.CONFIRMING_DRY_RUN)
-    controller._pending_plan = MagicMock()
     controller.confirmation_frames = [b"audio_chunk"]
 
     pcm = np.zeros(1280, dtype=np.int16)
@@ -223,7 +222,6 @@ def test_lock_screen_cancels_confirming_dry_run(mock_deps):
         controller.start()
 
     assert state_manager.get_state() == JarvisState.SUSPENDED
-    assert controller._pending_plan is None
     assert controller.confirmation_frames == []
 
 
@@ -534,3 +532,76 @@ def test_controller_confirmation_rejects_negated_phrase_uses_fresh_time_and_snap
     active_dialog.reject.assert_called_once()
     active_dialog.approve.assert_not_called()
     assert controller.ignore_audio_until == pytest.approx(200.3)
+
+
+def test_lock_screen_during_confirmation_rejects_active_dialog(mock_deps):
+    active_dialog = MagicMock()
+    mock_deps["dispatcher"].active_dialog = active_dialog
+    controller = JarvisController(**mock_deps)
+    state_manager.set_state(JarvisState.CONFIRMING_DRY_RUN)
+
+    pcm = np.zeros(1280, dtype=np.int16)
+    reads = 0
+
+    def stop_on_second():
+        nonlocal reads
+        reads += 1
+        if reads >= 2:
+            mock_deps["stop_event"].set()
+        return (pcm, 5.0)
+
+    controller.audio_manager.read_frame = MagicMock(side_effect=stop_on_second)
+
+    with (
+        patch.object(
+            controller.activation_manager, "is_screen_locked", return_value=True
+        ),
+        patch.object(
+            controller.activation_manager, "is_fullscreen", return_value=False
+        ),
+        patch.object(
+            controller.activation_manager, "is_hotkey_pressed", return_value=False
+        ),
+    ):
+        controller.start()
+
+    active_dialog.reject.assert_called_once()
+    assert state_manager.get_state() == JarvisState.SUSPENDED
+
+
+def test_idle_skips_wakeword_predict_in_push_to_talk_mode(mock_deps):
+    from core.activation import ActivationContext
+
+    mock_deps["config"] = {"voice_activation": {"mode": "push_to_talk"}}
+    controller = JarvisController(**mock_deps)
+    state_manager.set_state(JarvisState.IDLE)
+    pcm = np.zeros(1280, dtype=np.int16)
+    ctx = ActivationContext(
+        wakeword_score=0.0,
+        wakeword_detected=None,
+        is_fullscreen=False,
+        is_hotkey_pressed=False,
+        current_state=JarvisState.IDLE,
+        timestamp=time.time() + 10.0,
+        is_screen_locked=False,
+    )
+    controller.cooldown = 0.0
+    controller._handle_idle(pcm, 100.0, ctx)
+    controller.model.predict.assert_not_called()
+
+
+def test_on_state_change_unloads_stt_engine_in_daemon_thread(mock_deps):
+    import threading
+
+    controller = JarvisController(**mock_deps)
+    called_threads: list[str] = []
+    done = threading.Event()
+
+    def fake_unload() -> None:
+        called_threads.append(threading.current_thread().name)
+        done.set()
+
+    with patch("core.controller.stt_engine.unload", side_effect=fake_unload):
+        controller._on_state_change(JarvisState.IDLE, JarvisState.SLEEPING, None)
+        assert done.wait(timeout=1.0)
+    assert called_threads[0] != threading.current_thread().name

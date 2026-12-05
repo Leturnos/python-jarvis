@@ -18,7 +18,50 @@ logger = logging.getLogger(__name__)
 
 _DESKTOP_READOBJECTS = 0x0001
 _UOI_NAME = 2
+_MONITOR_DEFAULTTONEAREST = 2
 _LAST_FG_PROC_CACHE: tuple[int, int, str] | None = None
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint),
+        ("rcMonitor", _RECT),
+        ("rcWork", _RECT),
+        ("dwFlags", ctypes.c_uint),
+    ]
+
+
+_user32: Any = None
+try:
+    _user32 = ctypes.windll.user32
+    _user32.OpenInputDesktop.restype = ctypes.c_void_p
+    _user32.CloseDesktop.argtypes = [ctypes.c_void_p]
+    _user32.GetUserObjectInformationW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_uint,
+        ctypes.POINTER(ctypes.c_uint),
+    ]
+    _user32.GetUserObjectInformationW.restype = ctypes.c_bool
+    _user32.MonitorFromWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    _user32.MonitorFromWindow.restype = ctypes.c_void_p
+    _user32.GetMonitorInfoW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_MONITORINFO),
+    ]
+    _user32.GetMonitorInfoW.restype = ctypes.c_bool
+except Exception:
+    _user32 = None
 
 
 def is_screen_locked() -> bool:
@@ -26,18 +69,7 @@ def is_screen_locked() -> bool:
     using a read-only desktop query without invoking SwitchDesktop.
     """
     try:
-        user32 = ctypes.windll.user32
-        user32.OpenInputDesktop.restype = ctypes.c_void_p
-        user32.CloseDesktop.argtypes = [ctypes.c_void_p]
-        user32.GetUserObjectInformationW.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            ctypes.c_uint,
-            ctypes.POINTER(ctypes.c_uint),
-        ]
-        user32.GetUserObjectInformationW.restype = ctypes.c_bool
-
+        user32 = _user32 or ctypes.windll.user32
         desk = user32.OpenInputDesktop(0, False, _DESKTOP_READOBJECTS)
         if not desk:
             return True
@@ -93,8 +125,25 @@ def is_foreground_fullscreen() -> bool:
         width = rect[2] - rect[0]
         height = rect[3] - rect[1]
 
-        screen_width = win32api.GetSystemMetrics(win32con.SM_CXSCREEN)
-        screen_height = win32api.GetSystemMetrics(win32con.SM_CYSCREEN)
+        screen_width = 0
+        screen_height = 0
+        try:
+            user32 = _user32 or ctypes.windll.user32
+            hmon = user32.MonitorFromWindow(
+                ctypes.c_void_p(hwnd), _MONITOR_DEFAULTTONEAREST
+            )
+            if hmon:
+                mi = _MONITORINFO()
+                mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                if user32.GetMonitorInfoW(ctypes.c_void_p(hmon), ctypes.byref(mi)):
+                    screen_width = mi.rcMonitor.right - mi.rcMonitor.left
+                    screen_height = mi.rcMonitor.bottom - mi.rcMonitor.top
+        except Exception:
+            pass
+
+        if screen_width <= 0 or screen_height <= 0:
+            screen_width = win32api.GetSystemMetrics(win32con.SM_CXSCREEN)
+            screen_height = win32api.GetSystemMetrics(win32con.SM_CYSCREEN)
 
         if not (width >= screen_width and height >= screen_height):
             return False
@@ -196,6 +245,7 @@ class ActivationManager:
         # State tracking for hysteresis and transitions
         self.last_state_change_time = 0.0
         self.is_ptt_active = False
+        self._was_hotkey_pressed = False
         self._last_suspend_source = "FULLSCREEN_APP"
 
         # Throttled Win32 environment polling state
@@ -282,8 +332,13 @@ class ActivationManager:
     def evaluate(self, context: ActivationContext) -> ActivationAction:
         """Evaluates the current environment context and decides on an activation action."""
 
+        was_hotkey_pressed = self._was_hotkey_pressed
+        self._was_hotkey_pressed = context.is_hotkey_pressed
+        rising_edge = context.is_hotkey_pressed and not was_hotkey_pressed
+
         # 0. Check for Lock Screen (Workstation locked)
         if context.is_screen_locked:
+            self.is_ptt_active = False
             if self.auto_suspend_lock and context.current_state == JarvisState.IDLE:
                 self._update_metric("activation_suspend")
                 self._update_metric("lock_screen_suspend_count")
@@ -306,6 +361,8 @@ class ActivationManager:
                 return ActivationAction(ActivationActionType.SUSPEND, "FULLSCREEN_APP")
 
         if context.current_state == JarvisState.SUSPENDED:
+            if not context.is_hotkey_pressed and self.is_ptt_active:
+                self.is_ptt_active = False
             # Allow Push-To-Talk to wake up immediately from fullscreen suspension (if screen is not locked)
             if (
                 not context.is_screen_locked
@@ -333,19 +390,33 @@ class ActivationManager:
 
         # 2. Check Push-To-Talk (Priority)
         if self.mode in ("hybrid", "push_to_talk"):
-            if context.is_hotkey_pressed:
-                if not self.is_ptt_active:
-                    self.is_ptt_active = True
-                    self._update_metric("activation_ptt")
-                    return ActivationAction(
-                        ActivationActionType.TRIGGER_PTT_START, "PTT"
-                    )
+            if self.ptt_behavior == "toggle":
+                if rising_edge:
+                    if not self.is_ptt_active:
+                        self.is_ptt_active = True
+                        self._update_metric("activation_ptt")
+                        return ActivationAction(
+                            ActivationActionType.TRIGGER_PTT_START, "PTT"
+                        )
+                    if context.current_state == JarvisState.LISTENING:
+                        self.is_ptt_active = False
+                        return ActivationAction(
+                            ActivationActionType.TRIGGER_PTT_STOP, "PTT"
+                        )
             else:
-                if self.is_ptt_active:
-                    self.is_ptt_active = False
-                    return ActivationAction(
-                        ActivationActionType.TRIGGER_PTT_STOP, "PTT"
-                    )
+                if context.is_hotkey_pressed:
+                    if not self.is_ptt_active:
+                        self.is_ptt_active = True
+                        self._update_metric("activation_ptt")
+                        return ActivationAction(
+                            ActivationActionType.TRIGGER_PTT_START, "PTT"
+                        )
+                else:
+                    if self.is_ptt_active:
+                        self.is_ptt_active = False
+                        return ActivationAction(
+                            ActivationActionType.TRIGGER_PTT_STOP, "PTT"
+                        )
 
         # 3. Check Wake Word
         if self.mode in ("hybrid", "always_listening") and self.ww_config.get(
@@ -383,6 +454,8 @@ class ActivationManager:
 
     def is_hotkey_pressed(self) -> bool:
         """Checks if the configured PTT hotkey is currently pressed."""
+        if not self.ptt_key or not self.ptt_key.strip():
+            return False
         try:
             # Map standard modifier keys to Windows Virtual Key Codes (VK)
             vk_map = {
@@ -400,9 +473,17 @@ class ActivationManager:
                 "rshift": win32con.VK_RSHIFT,
                 "win": win32con.VK_LWIN,
                 "windows": win32con.VK_LWIN,
+                "space": win32con.VK_SPACE,
+                "tab": win32con.VK_TAB,
+                "enter": win32con.VK_RETURN,
+                "esc": win32con.VK_ESCAPE,
+                "escape": win32con.VK_ESCAPE,
+                **{f"f{n}": getattr(win32con, f"VK_F{n}") for n in range(1, 13)},
             }
 
-            parts = [p.strip().lower() for p in self.ptt_key.split("+")]
+            parts = [p.strip().lower() for p in self.ptt_key.split("+") if p.strip()]
+            if not parts:
+                return False
 
             # Special check for Windows AltGr: AltGr synthesizes VK_LCONTROL + VK_RMENU.
             # If the user presses AltGr, both generic VK_CONTROL and VK_MENU report down.
