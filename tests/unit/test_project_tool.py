@@ -122,20 +122,43 @@ def test_project_tool_read_file_relative_path_uses_workspace_as_base(tmp_path: P
     assert "x = 42" in result["content"]
 
 
-def test_project_tool_list_files_skips_symlinks_escaping_workspace(tmp_path: Path):
-    import pytest
-
+def test_project_tool_list_files_skips_symlinks_escaping_workspace(
+    tmp_path: Path, monkeypatch
+):
     workspace = tmp_path / "my_project"
     workspace.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret.py").write_text("s = 1", encoding="utf-8")
+    link_dir = workspace / "link"
+    real_symlink = True
     try:
-        (workspace / "link").symlink_to(outside, target_is_directory=True)
+        link_dir.symlink_to(outside, target_is_directory=True)
     except (OSError, NotImplementedError):
-        pytest.skip("symlink creation not permitted")
+        # Windows without Developer Mode/Admin denies os.symlink; simulate symlink check cleanly.
+        real_symlink = False
+        link_dir.mkdir()
+        (link_dir / "secret.py").write_text("s = 1", encoding="utf-8")
+        orig_is_symlink = Path.is_symlink
+
+        def fake_is_symlink(self: Path) -> bool:
+            if self == link_dir:
+                return True
+            return orig_is_symlink(self)
+
+        monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
 
     guard = PathGuard(allowed_workspaces=[str(workspace)])
+    if not real_symlink:
+        orig_is_safe_path = guard.is_safe_path
+
+        def fake_is_safe_path(path: str | Path) -> bool:
+            if Path(path) == link_dir:
+                return False
+            return orig_is_safe_path(path)
+
+        monkeypatch.setattr(guard, "is_safe_path", fake_is_safe_path)
+
     tool = ProjectInspectTool(path_guard=guard)
 
     result = tool.execute(action="list_files", workspace=str(workspace), max_depth=3)
