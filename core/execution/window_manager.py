@@ -31,14 +31,33 @@ class WindowInfo:
         return self.executable
 
 
+_ENV_VAR_PATTERN = re.compile(
+    r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|%([A-Za-z_][A-Za-z0-9_]*)%|\$([A-Za-z_][A-Za-z0-9_]*)"
+)
+_SECRET_ENV_SUFFIXES = ("_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD")
+
+
+def _expand_safe_env_vars(value: str) -> str:
+    """Expands non-secret environment variables in ${VAR}, %VAR%, and $VAR forms."""
+
+    def _replace(match: re.Match[str]) -> str:
+        var_name = match.group(1) or match.group(2) or match.group(3)
+        if var_name.upper().endswith(_SECRET_ENV_SUFFIXES):
+            return match.group(0)
+        return os.environ.get(var_name, match.group(0))
+
+    return _ENV_VAR_PATTERN.sub(_replace, value)
+
+
 def is_uri_or_url(target: str) -> bool:
     """Checks if a target string is a web URL or custom URI protocol scheme."""
-    if target.startswith(("http://", "https://", "ftp://", "mailto:")):
+    clean_target = target.strip()
+    if clean_target.startswith(("http://", "https://", "ftp://", "mailto:")):
         return True
     # Custom URI schemes (e.g. calc:, ms-settings:, steam://, com.epicgames.launcher:)
     # Must have a colon, but exclude Windows drive paths like C:\ or C:/
-    if ":" in target and not re.match(r"^[a-zA-Z]:[\\/]", target):
-        scheme = target.split(":", 1)[0]
+    if ":" in clean_target and not re.match(r"^[a-zA-Z]:[\\/]", clean_target):
+        scheme = clean_target.split(":", 1)[0]
         if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*$", scheme):
             return True
     return False
@@ -301,9 +320,12 @@ class WindowManager:
         focus_timeout = t_out.get("focus", 3.0)
         focus_retries = t_out.get("focus_retries", 3)
 
+        clean_target = target.strip()
         # URLs/URIs must never expand env vars (prevents secret exfiltration).
         expanded_target = (
-            target if is_uri_or_url(target) else os.path.expandvars(target)
+            clean_target
+            if is_uri_or_url(clean_target)
+            else _expand_safe_env_vars(clean_target)
         )
         if expanded_target.lower() == "calc:":
             expanded_target = "calc.exe"

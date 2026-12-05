@@ -156,7 +156,10 @@ class ProjectInspectTool(BaseTool):
                     continue
                 if self._is_protected_file(entry):
                     continue
-                if entry.is_symlink() and not self.guard.is_safe_path(entry):
+                is_reparse = entry.is_symlink() or (
+                    hasattr(entry, "is_junction") and entry.is_junction()
+                )
+                if is_reparse and not self.guard.is_safe_path(entry):
                     continue
                 if len(lines) >= max_items:
                     lines.append(

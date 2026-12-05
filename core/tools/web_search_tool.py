@@ -7,9 +7,13 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from dotenv import dotenv_values
+
 from core.execution.execution_plan import RiskLevel
 from core.infra.config import config
+from core.infra.keyring_manager import KeyringManager
 from core.infra.logger_config import logger
+from core.shared.paths import get_app_root
 from core.tools.base import BaseTool
 
 
@@ -78,7 +82,11 @@ class WebSearchTool(BaseTool):
         limit = max_results if max_results is not None else self.default_max_results
 
         try:
-            tavily_key = os.getenv("TAVILY_API_KEY")
+            tavily_key = (
+                os.getenv("TAVILY_API_KEY")
+                or KeyringManager.get_secret("python-jarvis", "TAVILY_API_KEY")
+                or dotenv_values(get_app_root() / ".env").get("TAVILY_API_KEY")
+            )
             if self.provider == "tavily" and tavily_key:
                 return self._search_tavily(q, limit, tavily_key)
             return self._search_duckduckgo(q, limit)
