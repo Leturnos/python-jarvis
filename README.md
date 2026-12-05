@@ -106,7 +106,7 @@ O Jarvis possui um sistema de atualização integrado com o GitHub Releases:
 Nós separamos as coisas para facilitar sua vida. Existem três formas principais de personalizar o Jarvis:
 
 1. **Pela Própria Interface Gráfica (Recomendado):**
-   Abra o **Painel do Jarvis** clicando com o botão direito no ícone da bandeja e escolhendo **Mostrar Painel** (ou dois cliques no ícone). Na aba **Configurações**:
+   Abra o **Painel do Jarvis** clicando com o botão direito no ícone da bandeja e escolhendo **Exibir Painel** (ou dois cliques no ícone). Na aba **Configurações**:
    - Escolha o provedor de IA ativo (`Gemini`, `OpenAI`, `Anthropic`, `DeepSeek` ou `OpenRouter`).
    - Digite ou cole sua chave de API e clique em **Salvar Chave** (ela será guardada criptografada no Windows Credential Manager / Keyring).
    - Escolha a **Voz / Persona do Assistente** (incluindo J.A.R.V.I.S. Mark III, F.R.I.D.A.Y. Mark L ou vozes neurais de estúdio), ajuste velocidade/volume, limpe pacotes não usados e personalize as frases faladas em cada etapa.
@@ -124,10 +124,11 @@ Nós separamos as coisas para facilitar sua vida. Existem três formas principai
      - `push_to_talk`: Configure a tecla (ex: `ctrl+alt`) e se quer segurar para falar (`hold`) ou apenas um toque (`toggle`).
      - `auto_suspend`: Ative o `fullscreen: true` para o Jarvis silenciar automaticamente em jogos ou vídeos em tela cheia.
    - **Paleta de Comandos (`command_palette`):** Configure a tecla de atalho global para a paleta (padrão: `ctrl+shift+p`).
+   - **Comportamento da IA (`ai`):**
+     - `proactivity`: Escolha `objective` (padrão: respostas curtas, diretas e naturais) ou `proactive` (sugere recomendações úteis e práticas).
    - **Cérebro do Jarvis (`llm`):**
      - `active_provider`: Escolha entre `gemini`, `openai`, `anthropic`, `deepseek` ou `openrouter`.
-     - `proactivity`: Escolha `objective` (padrão: respostas curtas, diretas e naturais) ou `conversational` (respostas mais explicativas).
-   - **Localização Padrão (`location`):**
+   - **Localização Padrão (`tools.weather.default_city`):**
      - Defina sua cidade padrão para consultas de clima (ex: `São Paulo`).
    - **Voz do Jarvis (`tts`):** No campo `voice_keyword`, coloque parte do nome da voz que você tem instalada no Windows (ex: "maria", "zira", "david"). Se ele não encontrar a que você pediu, ele tentará usar uma voz em Português automaticamente.
 

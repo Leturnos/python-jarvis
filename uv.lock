@@ -5428,6 +5428,7 @@ version = "1.0.0"
 source = { virtual = "." }
 dependencies = [
     { name = "certifi" },
+    { name = "espeakng-loader" },
     { name = "faster-whisper" },
     { name = "keyboard" },
     { name = "keyring" },
@@ -5435,6 +5436,7 @@ dependencies = [
     { name = "numpy" },
     { name = "opencv-python" },
     { name = "openwakeword" },
+    { name = "phonemizer-fork" },
     { name = "pillow" },
     { name = "piper-onnx" },
     { name = "plyer" },
@@ -5465,6 +5467,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "certifi", specifier = ">=2026.10.18" },
+    { name = "espeakng-loader", specifier = ">=0.2.4" },
     { name = "faster-whisper", specifier = ">=1.2.1" },
     { name = "keyboard", specifier = ">=0.13.5" },
     { name = "keyring", specifier = ">=25.7.0" },
@@ -5472,6 +5475,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.4.4" },
     { name = "opencv-python", specifier = ">=4.13.0.92" },
     { name = "openwakeword", specifier = ">=0.4.0" },
+    { name = "phonemizer-fork", specifier = ">=3.3.2" },
     { name = "pillow", specifier = ">=13.0.0" },
     { name = "piper-onnx", specifier = ">=1.0.6" },
     { name = "plyer", specifier = ">=2.1.0" },

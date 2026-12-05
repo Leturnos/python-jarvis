@@ -39,7 +39,6 @@ def test_spec_file_configuration():
     # Verify essential hiddenimports
     essential_hidden_imports = [
         "litellm",
-        "litellm.providers",
         "litellm.litellm_core_utils",
         "litellm.llms",
         "tiktoken",
@@ -374,3 +373,158 @@ def test_write_checksums_matches_hashlib(tmp_path):
     assert checksum_file == tmp_path / "SHA256SUMS.txt"
     line = checksum_file.read_text("utf-8").strip()
     assert line == f"{hashlib.sha256(b'abc').hexdigest()}  Jarvis-windows-x64.zip"
+
+
+def test_jarvis_spec_uses_allowlisted_resources_and_excludes_test_tools():
+    spec_text = SPEC_FILE.read_text(encoding="utf-8")
+    assert "('resources/*', 'resources')" not in spec_text
+    assert "('resources/*.ico', 'resources')" in spec_text
+    assert "('resources/*.png', 'resources')" in spec_text
+    assert "('resources/*.qss', 'resources')" in spec_text
+    assert "('plugins/*.yaml', 'plugins')" in spec_text
+    for excluded in (
+        "'pytest'",
+        "'_pytest'",
+        "'mypy'",
+        "'tkinter'",
+        "'unittest'",
+        "'botocore'",
+        "'boto3'",
+        "'litellm.proxy'",
+        "'ruff'",
+        "'pre_commit'",
+        "'PyInstaller'",
+        "'setuptools'",
+    ):
+        assert excluded in spec_text
+    assert "'litellm.providers'" not in spec_text
+    assert "'pyqtdarktheme'" not in spec_text
+    assert "litellm/proxy" in spec_text
+    assert "except Exception:\n        pass" not in spec_text
+
+
+def test_build_exe_copy_user_facing_assets_allowlists_resources_and_plugins(tmp_path):
+    from scripts import build_exe
+
+    fake_root = tmp_path / "repo"
+    (fake_root / "resources").mkdir(parents=True)
+    (fake_root / "plugins").mkdir(parents=True)
+    (fake_root / "data" / "media").mkdir(parents=True)
+    (fake_root / "models").mkdir(parents=True)
+    (fake_root / "config.yaml").write_text("x: 1", encoding="utf-8")
+    (fake_root / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    (fake_root / "models" / "hey_jarvis.onnx").write_bytes(b"onnx")
+    (fake_root / "plugins" / "devtools.yaml").write_text(
+        "id: devtools", encoding="utf-8"
+    )
+    (fake_root / "plugins" / "ignored.txt").write_text("nope", encoding="utf-8")
+    (fake_root / "resources" / "icon.ico").write_bytes(b"ico")
+    (fake_root / "resources" / "play.png").write_bytes(b"png")
+    (fake_root / "resources" / "styles.qss").write_text("QWidget {}", encoding="utf-8")
+    (fake_root / "resources" / "Jarvis.lnk").write_bytes(b"shortcut-leak")
+    (fake_root / "resources" / "launcher.vbs").write_text("WScript", encoding="utf-8")
+    (fake_root / "data" / "media" / "playlists.json").write_text("{}", encoding="utf-8")
+
+    fake_dist = tmp_path / "dist" / "Jarvis"
+    fake_dist.mkdir(parents=True)
+
+    with (
+        patch.object(build_exe, "ROOT_DIR", fake_root),
+        patch.object(build_exe, "MODELS_DIR", fake_root / "models"),
+    ):
+        build_exe.copy_user_facing_assets(fake_dist)
+
+    assert (fake_dist / "plugins" / "devtools.yaml").exists()
+    assert not (fake_dist / "plugins" / "ignored.txt").exists()
+    assert (fake_dist / "resources" / "icon.ico").exists()
+    assert (fake_dist / "resources" / "play.png").exists()
+    assert (fake_dist / "resources" / "styles.qss").exists()
+    assert not (fake_dist / "resources" / "Jarvis.lnk").exists()
+    assert not (fake_dist / "resources" / "launcher.vbs").exists()
+
+
+def test_generate_icon_fallback_writes_valid_70_byte_ico(tmp_path):
+    import builtins
+    import io
+    import struct
+
+    from PIL import Image
+
+    from scripts.build_exe import generate_icon_if_needed
+
+    target = tmp_path / "fallback.ico"
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "PIL":
+            raise ImportError("no PIL")
+        return real_import(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=fake_import):
+        generate_icon_if_needed(target)
+
+    raw = target.read_bytes()
+    assert len(raw) == 70
+    reserved, img_type, count = struct.unpack_from("<HHH", raw, 0)
+    assert (reserved, img_type, count) == (0, 1, 1)
+    bytes_in_res, offset = struct.unpack_from("<II", raw, 14)
+    assert bytes_in_res == 48
+    assert offset == 22
+    with Image.open(io.BytesIO(raw)) as img:
+        assert img.format == "ICO"
+        assert img.size == (1, 1)
+
+
+def test_create_release_zip_excludes_lnk_vbs_portable_flag_and_custom_plugins(tmp_path):
+    import zipfile
+
+    from scripts.create_release_zip import create_release_zip
+
+    jarvis_dir = tmp_path / "Jarvis"
+    (jarvis_dir / "resources").mkdir(parents=True)
+    (jarvis_dir / "custom_plugins").mkdir(parents=True)
+    (jarvis_dir / "Jarvis.exe").write_bytes(b"exe")
+    (jarvis_dir / "resources" / "icon.ico").write_bytes(b"ico")
+    (jarvis_dir / "resources" / "Jarvis.lnk").write_bytes(b"leak")
+    (jarvis_dir / "resources" / "launcher.vbs").write_bytes(b"vbs")
+    (jarvis_dir / "portable.flag").write_text("", encoding="utf-8")
+    (jarvis_dir / "custom_plugins" / "mine.yaml").write_text("id: x", encoding="utf-8")
+    zip_path = create_release_zip(version="v1.0.0", dist_dir=tmp_path)
+    with zipfile.ZipFile(zip_path) as zf:
+        names = zf.namelist()
+    assert any(n.endswith("icon.ico") for n in names)
+    assert not any(
+        n.endswith((".lnk", ".vbs", "portable.flag", "mine.yaml")) for n in names
+    )
+
+
+def test_create_release_zip_ignores_versioned_cli_flag_when_imported(tmp_path):
+    from scripts.create_release_zip import create_release_zip
+
+    jarvis_dir = tmp_path / "Jarvis"
+    jarvis_dir.mkdir(parents=True)
+    (jarvis_dir / "Jarvis.exe").write_bytes(b"exe")
+
+    with patch("sys.argv", ["pytest", "--versioned"]):
+        unversioned_zip = create_release_zip(version="v1.0.0", dist_dir=tmp_path)
+        assert unversioned_zip.name == "Jarvis-windows-x64.zip"
+
+        versioned_zip = create_release_zip(
+            version="v1.0.0", dist_dir=tmp_path, versioned_name=True
+        )
+        assert versioned_zip.name == "Jarvis-v1.0.0-windows-x64.zip"
+
+
+def test_release_workflow_passes_ref_name_via_env_not_inline_powershell():
+    import yaml
+
+    wf_path = ROOT_DIR / ".github" / "workflows" / "release.yml"
+    wf_text = wf_path.read_text(encoding="utf-8")
+    assert "check_version_tag.py ${{ github.ref_name }}" not in wf_text
+    assert "RELEASE_TAG" in wf_text
+    assert '"$env:RELEASE_TAG"' in wf_text
+    assert "prerelease: ${{ contains(github.ref_name, '-') }}" in wf_text
+
+    wf = yaml.safe_load(wf_text)
+    assert "permissions" not in wf
+    assert wf["jobs"]["build-and-release"]["permissions"] == {"contents": "write"}

@@ -12,15 +12,23 @@ Este diretório contém a lógica de negócios essencial e as integrações para
 
 ### 🎙️ Áudio (`core/audio/`)
 - **`audio_engine.py`**: Gerencia os streams do PyAudio e detecção de wake word offline. *Regra:* O processamento deve ser rápido e não bloqueante.
-- **`stt_engine.py`**: Wrapper para o modelo `faster-whisper` com suporte a lazy loading.
-- **`tts_engine.py`**: Engine de Text-to-Speech (SAPI5) com thread dedicada e fila de fala.
+- **`audio_loop.py`**: Loop contínuo de leitura de áudio, detecção de fala, timeout de comando e reconexão de microfone.
+- **`audio_cues.py`**: Feedback sonoro leve (bips de ativação/conclusão).
+- **`portaudio_lock.py`**: Sincronização thread-safe (`PORTAUDIO_LOCK`) para inicialização e encerramento do PortAudio no Windows.
+- **`stt_engine.py`**: Wrapper para o modelo `faster-whisper` com suporte a lazy loading e Silero VAD.
+- **`tts_engine.py`**: Engine de Text-to-Speech (SAPI5 + Piper ONNX) com thread dedicada e fila de fala.
+- **`voice_catalog.py` / `voice_dsp.py` / `voice_manager.py`**: Catálogo, download verificado por SHA-256 e efeitos DSP de vozes neurais.
 
 ### 🤖 Inteligência Artificial (`core/ai/` & `core/tools/`)
 - **`llm_agent.py`**: Interface com o provedor de LLM. *Regra:* Prompts devem impor saída JSON estrita.
 - **`command_resolver.py`**: Lógica de roteamento local (Match Exato e Fuzzy Match).
 - **`prompt_guard.py`**: Camada de segurança contra injeção de prompt e sanitização de saída.
 - **`conversation_memory.py`**: Memória conversacional multi-turn em janela deslizante para permitir perguntas de acompanhamento.
-- **`tools/`**: Ferramentas de pesquisa rápida (`weather_tool.py` com probabilidade de precipitação e `stock_tool.py` com cotações de mercado via Yahoo Finance).
+- **`sentence_buffer.py`**: Segmentação incremental de orações para streaming de resposta em TTS.
+- **`tools/`**: Registro (`tool_registry.py`) e ferramentas nativas (`weather_tool.py`, `finance_tool.py`, `dev_port_tool.py`, `notes_tool.py`, `calendar_tool.py`, `clipboard_tool.py`, `timer_tool.py`, `calculator_tool.py`, `youtube_tool.py`, `web_search_tool.py`, `project_tool.py`, `git_tool.py`, `github_tool.py`).
+
+### 🛡️ Segurança (`core/security/`)
+- **`path_guard.py`**: Sandbox de caminhos (`PathGuard`) ancorada em `get_app_root()`, com bloqueio de travessia, symlinks externos, dispositivos reservados DOS e NTFS ADS.
 
 ### 🧠 Abstração e Cache de LLM (`core/llm/` & `core/cache/`)
 - **`llm/base.py`**: Definição de `BaseLLMProvider`.
@@ -54,27 +62,35 @@ Este diretório contém a lógica de negócios essencial e as integrações para
 - **`rate_limiter.py`**: Controle de quotas e limites de uso da API de LLM.
 
 ### 🛠️ Infraestrutura e Dados (`core/infra/` & `core/persistence/`)
-- **`infra/config.py`**: Carregador centralizado de configuração (YAML + ENV).
-- **`infra/logger_config.py`**: Configuração global de logs.
+- **`infra/config.py`**: Carregador centralizado de configuração (YAML + ENV) com escrita atômica e lock.
+- **`infra/first_run.py`**: Controle e detecção de primeira execução.
 - **`infra/keyring_manager.py`**: Acesso seguro a segredos via OS Keyring.
+- **`infra/logger_config.py`**: Configuração global de logs.
+- **`infra/network.py`**: Opener HTTPS-only com validação pré-hop de redirecionamentos e `certifi`.
+- **`infra/presets.py`**: Perfis de desempenho (`ultra_economic`, `economic`, `balanced`, `performance`, `auto`).
+- **`infra/updater.py` / `infra/update_preferences.py`**: Verificação, download verificado (SHA-256) e aplicação segura de atualizações via GitHub Releases.
 - **`persistence/history_db.py`**: Gerencia o SQLite `data/history.db` para auditoria.
 
 ### 💻 Interface de Usuário (`core/ui/`)
 - **`app_controller.py`**: Controlador central da UI baseado em PySide6 e integração do ciclo de vida da aplicação (inclusive `QSystemTrayIcon` e modo Onboarding).
 - **`main_window.py`**: Janela principal com suporte a navegação por abas (`Pivot`).
 - **`tabs/`**: Abas modulares do painel:
+  - `status_tab.py`: Painel principal de status, microfone, calibração e diagnóstico.
   - `history_tab.py`: Tabela de auditoria do histórico de execuções com busca e atualização.
-  - `settings_tab.py`: Painel de preferências, seleção de provedor LLM, gerenciamento de chaves via Keyring e autostart.
-- **`command_palette.py`**: Interface de entrada rápida via teclado (Spotlight-like) registrada via hotkey global.
+  - `plugins_tab.py`: Visualização e recarregamento de plugins padrão e do usuário.
+  - `settings_tab.py`: Painel de preferências, seleção de provedor LLM, gerenciamento de chaves via Keyring, vozes, atualizações e autostart.
+- **`command_palette_qt.py`**: Interface de entrada rápida via teclado (Spotlight-like) registrada via hotkey global.
 - **`security_ui.py`**: Diálogo modal PySide6 para autorização de comandos com nível de risco elevado.
-- **`notifications.py`**: Notificações nativas do Windows usando `plyer`.
-- **`voice_overlay.py`**: HUD visual flutuante com feedback de escuta do microfone em tempo real.
-- **`widgets/status_card.py`**: Widget personalizado para exibir o status atual do Jarvis.
+- **`notifications.py` / `desktop_notifications.py`**: Notificações nativas do Windows e HUD flutuante no desktop.
+- **`voice_overlay.py` / `screen_position.py`**: HUD visual flutuante com feedback de escuta do microfone em tempo real.
+- **`widgets/`**: Widgets personalizados (`status_card.py`, `title_bar.py`, `audio_calibration_dialog.py`, `hotkey_recorder.py`, `safe_slider.py`, `voice_combo_box.py`).
 
 ### 🧱 Utilitários Compartilhados (`core/shared/`)
-- **`paths.py`**: Resolução portável de diretórios raiz (`get_app_root`) compatível com modo desenvolvimento e binários empacotados (`sys.frozen`). Não deve importar logger nem infraestrutura.
-- **`utils.py`**: Funções auxiliares (ex: `normalize_text`, `manage_autostart`).
-- **`errors.py`**: Definições de exceções (Technical vs Business).
+- **`paths.py`**: Resolução portável de diretórios (`get_app_root`, `get_user_data_dir`, `get_user_config_path`, `get_log_dir`, `get_user_plugins_dir`) compatível com modo desenvolvimento, portátil (`portable.flag`) e `%APPDATA%` (`sys.frozen`). Não deve importar logger nem infraestrutura.
+- **`sqlite_base.py`**: Base SQLite com WAL e `busy_timeout`.
+- **`utils.py`**: Funções auxiliares (ex: `normalize_text`, `manage_autostart`, `trim_working_set`).
+- **`voice_responses.py`**: Frases e avaliação segura de confirmação por voz.
+- **`constants.py` / `errors.py`**: Constantes globais e definições de exceções (Technical vs Business).
 
 ## ⚠️ Considerações Importantes
 - **Especificidades do Windows:** Muitos módulos dependem fortemente de `win32gui`, `win32con` e `pythoncom`.

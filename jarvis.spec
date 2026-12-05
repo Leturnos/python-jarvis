@@ -6,8 +6,6 @@ and all essential neural net / UI runtime dependencies.
 """
 
 import glob
-import os
-from pathlib import Path
 
 block_cipher = None
 
@@ -16,7 +14,9 @@ from PyInstaller.utils.hooks import collect_data_files
 # Base datas required at runtime
 datas = [
     ('plugins/*.yaml', 'plugins'),
-    ('resources/*', 'resources'),
+    ('resources/*.ico', 'resources'),
+    ('resources/*.png', 'resources'),
+    ('resources/*.qss', 'resources'),
     ('data/media/*.json', 'data/media'),
     ('config.yaml', '.'),
     ('pyproject.toml', '.'),
@@ -36,10 +36,15 @@ package_datas = [
     'language_tags',
 ]
 for pkg in package_datas:
-    try:
-        datas += collect_data_files(pkg)
-    except Exception:
-        pass
+    pkg_datas = collect_data_files(pkg)
+    if pkg == 'litellm':
+        pkg_datas = [
+            (src, dst)
+            for src, dst in pkg_datas
+            if 'litellm/proxy' not in dst.replace('\\', '/')
+            and 'litellm/proxy' not in src.replace('\\', '/')
+        ]
+    datas += pkg_datas
 
 # Include onnx models if present; fallback to copying the models dir if none found yet
 if glob.glob('models/*.onnx'):
@@ -49,7 +54,6 @@ else:
 
 hidden_imports = [
     'litellm',
-    'litellm.providers',
     'litellm.litellm_core_utils',
     'litellm.llms',
     'tiktoken',
@@ -68,7 +72,6 @@ hidden_imports = [
     'keyring.backends.Windows',
     'psutil',
     'pyautogui',
-    'pyqtdarktheme',
     'keyboard',
     'pyaudio',
     'pyperclip',
@@ -92,7 +95,20 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        'pytest',
+        '_pytest',
+        'mypy',
+        'tkinter',
+        'unittest',
+        'botocore',
+        'boto3',
+        'litellm.proxy',
+        'ruff',
+        'pre_commit',
+        'PyInstaller',
+        'setuptools',
+    ],
     noarchive=False,
 )
 

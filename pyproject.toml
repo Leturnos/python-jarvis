@@ -26,6 +26,8 @@ dependencies = [
     "pywin32>=311",
     "pyyaml>=6.0.3",
     "certifi>=2026.10.18",
+    "espeakng-loader>=0.2.4",
+    "phonemizer-fork>=3.3.2",
     "piper-onnx>=1.0.6",
 ]
 
@@ -64,7 +66,7 @@ ignore = ["E501"]
 "core/tools/tool_registry.py" = ["PLC0415"]
 
 [tool.mypy]
-files = ["core", "main.py"]
+files = ["core", "main.py", "scripts"]
 show_error_codes = true
 python_version = "3.13"
 
@@ -102,9 +104,7 @@ module = [
     "win32event.*",
     "winerror.*",
     "piper_onnx",
-    "piper_onnx.*",
     "espeakng_loader",
-    "espeakng_loader.*",
     "phonemizer",
     "phonemizer.*",
 ]

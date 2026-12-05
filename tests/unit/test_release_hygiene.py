@@ -37,3 +37,46 @@ def test_shipped_llm_defaults_avoid_retired_models():
         assert model not in retired
         expected = DEFAULT_MODELS[prov].removeprefix("openrouter/")
         assert model == expected
+
+
+def test_pyproject_declares_tts_dependencies_and_scripts_mypy():
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
+    deps = [d.lower() for d in data["project"]["dependencies"]]
+    assert any(d.startswith("espeakng-loader") for d in deps)
+    assert any(d.startswith("phonemizer-fork") for d in deps)
+    assert "scripts" in data["tool"]["mypy"]["files"]
+
+
+def test_gitignore_ignores_portable_flag_and_env_variants():
+    lines = {
+        line.strip()
+        for line in (ROOT / ".gitignore").read_text("utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    assert "portable.flag" in lines
+    assert ".env.*" in lines
+    assert "!.env.example" in lines
+
+
+def test_docs_exist_and_avoid_stale_keys():
+    changelog = (ROOT / "CHANGELOG.md").read_text("utf-8")
+    assert "1.0.0" in changelog
+
+    readme = (ROOT / "README.md").read_text("utf-8")
+    assert "Exibir Painel" in readme
+    assert "Mostrar Painel" not in readme
+    assert "tools.weather.default_city" in readme
+    assert "(`location`)" not in readme
+    assert "(`ai`)" in readme
+
+    root_agents = (ROOT / "AGENTS.md").read_text("utf-8")
+    assert "tools/" in root_agents
+    assert "security/" in root_agents
+    assert "pyside6-fluent-widgets" in root_agents
+    assert "PyQt-Fluent-Widgets" not in root_agents
+    assert "get_user_data_dir" in root_agents
+    assert "get_user_config_path" in root_agents
+
+    core_agents = (ROOT / "core" / "AGENTS.md").read_text("utf-8")
+    assert "core/security/" in core_agents or "`security/`" in core_agents
+    assert "core/tools/" in core_agents or "`tools/`" in core_agents

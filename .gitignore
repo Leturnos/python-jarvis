@@ -30,6 +30,9 @@ scratch/
 
 # Environment Variables
 .env
+.env.*
+!.env.example
+portable.flag
 
 # Superpowers Plans
 docs/superpowers/plans/
