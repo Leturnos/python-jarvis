@@ -474,10 +474,12 @@ def test_settings_tab_subtabs_and_mini_monitor_position_sync():
     window = MainWindow(ui_adapter)
     tab = window.settings_tab
 
-    # Now 3 sub-tabs after merging performance into system
-    assert tab.sub_stack.count() == 3
+    # 5 hybrid sub-tabs: Tela, Voz, IA, Mídia/Tools, Sistema
+    assert tab.sub_stack.count() == 5
     assert "ui_voice" in tab.sub_pivot.items
+    assert "voice_audio" in tab.sub_pivot.items
     assert "ai_keys" in tab.sub_pivot.items
+    assert "tools_media" in tab.sub_pivot.items
     assert "sys_upd" in tab.sub_pivot.items
     assert "perf_loc" not in tab.sub_pivot.items
 
@@ -712,3 +714,71 @@ def test_dry_run_disable_requires_confirmation_modal():
             mock_bool_setting.assert_called_once_with("dry_run", "enabled", False)
     finally:
         config["dry_run"] = orig_dry_run
+
+
+def test_settings_tab_playlists_controls_open_and_restore(tmp_path):
+    import json
+
+    from core.media.providers.spotify import DEFAULT_PLAYLISTS_CATALOG
+
+    _ = QApplication.instance() or QApplication([])
+    ui_adapter = MagicMock()
+    ui_adapter.wakeword_name = "Hey Jarvis"
+    ui_adapter.visual_state_updated.connect = MagicMock()
+
+    app_dir = tmp_path / "app"
+    user_data_dir = tmp_path / "appdata" / "data"
+
+    with (
+        patch("core.ui.tabs.settings_tab.get_app_root", return_value=app_dir),
+        patch(
+            "core.ui.tabs.settings_tab.get_user_data_dir", return_value=user_data_dir
+        ),
+    ):
+        win = MainWindow(ui_adapter)
+        tab = win.settings_tab
+
+        assert hasattr(tab, "edit_playlists_btn")
+        assert hasattr(tab, "open_playlists_folder_btn")
+        assert hasattr(tab, "restore_playlists_btn")
+
+        expected_file = user_data_dir / "media" / "playlists.json"
+
+        with patch("core.ui.tabs.settings_tab.QDesktopServices.openUrl") as mock_open:
+            tab.edit_playlists_btn.click()
+            assert expected_file.exists()
+            mock_open.assert_called_once()
+            opened_url = mock_open.call_args.args[0].toLocalFile()
+            assert opened_url.replace("\\", "/") == str(
+                expected_file.resolve()
+            ).replace("\\", "/")
+
+        with patch("core.ui.tabs.settings_tab.QDesktopServices.openUrl") as mock_open:
+            tab.open_playlists_folder_btn.click()
+            mock_open.assert_called_once()
+            opened_dir = mock_open.call_args.args[0].toLocalFile()
+            assert opened_dir.replace("\\", "/") == str(
+                expected_file.parent.resolve()
+            ).replace("\\", "/")
+
+        custom_data = {"intents": {}, "keywords": {}}
+        expected_file.write_text(json.dumps(custom_data), encoding="utf-8")
+
+        with (
+            patch("core.ui.tabs.settings_tab.MessageBox") as mock_msg_cls,
+            patch("core.ui.tabs.settings_tab.show_success") as mock_success,
+        ):
+            # Cancel restore keeps custom contents
+            mock_msg_cls.return_value.exec.return_value = False
+            tab.restore_playlists_btn.click()
+            assert json.loads(expected_file.read_text(encoding="utf-8")) == custom_data
+            mock_success.assert_not_called()
+
+            # Confirm restore resets to DEFAULT_PLAYLISTS_CATALOG
+            mock_msg_cls.return_value.exec.return_value = True
+            tab.restore_playlists_btn.click()
+            assert (
+                json.loads(expected_file.read_text(encoding="utf-8"))
+                == DEFAULT_PLAYLISTS_CATALOG
+            )
+            mock_success.assert_called_once()
