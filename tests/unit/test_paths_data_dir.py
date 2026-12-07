@@ -96,3 +96,37 @@ def test_get_app_version_dynamically_reads_pyproject(tmp_path):
 
     with patch("core.shared.paths.get_app_root", return_value=fake_root):
         assert get_app_version() == "1.5.42"
+
+
+def test_get_user_plugins_dir_frozen_uses_appdata(tmp_path, monkeypatch):
+    from core.shared.paths import get_user_plugins_dir
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    result = get_user_plugins_dir(tmp_path / "app")
+    assert result == tmp_path / "roaming" / "Jarvis" / "plugins"
+    assert result.exists()
+
+
+def test_get_user_plugins_dir_portable_uses_app_root(tmp_path, monkeypatch):
+    from core.shared.paths import get_user_plugins_dir
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    (app_dir / "portable.flag").write_text("1", encoding="utf-8")
+    result = get_user_plugins_dir(app_dir)
+    assert result == app_dir / "custom_plugins"
+    assert result.exists()
+
+
+def test_get_user_plugins_dir_dev_uses_app_root(tmp_path, monkeypatch):
+    from core.shared.paths import get_user_plugins_dir
+
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    result = get_user_plugins_dir(app_dir)
+    assert result == app_dir / "custom_plugins"
+    assert result.exists()

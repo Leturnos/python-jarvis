@@ -1,4 +1,6 @@
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -33,9 +35,23 @@ class JarvisUIAdapter(QObject):
         }
 
         self.controller: Any = None
+        self._batch_depth = 0
+        self._batch_dirty = False
 
         # Listen to backend state changes instead of polling
         state_manager.add_callback(self._on_backend_state_change)
+
+    @contextmanager
+    def batch(self) -> Iterator[None]:
+        """Coalesces multiple update() calls within a single audio frame into one signal emission."""
+        self._batch_depth += 1
+        try:
+            yield
+        finally:
+            self._batch_depth -= 1
+            if self._batch_depth == 0 and self._batch_dirty:
+                self._batch_dirty = False
+                self.visual_state_updated.emit(self._visual_state.copy())
 
     def _on_backend_state_change(
         self,
@@ -59,25 +75,31 @@ class JarvisUIAdapter(QObject):
         mode: str | None = None,
     ) -> None:
         updated = False
-        if status is not None:
+        if status is not None and self._visual_state["status"] != status:
             self._visual_state["status"] = status
             updated = True
 
         if score is not None:
-            self._visual_state["score"] = float(score)
-            updated = True
+            score_val = float(score)
+            if self._visual_state["score"] != score_val:
+                self._visual_state["score"] = score_val
+                updated = True
 
         if volume is not None:
-            vol_int = int(np.abs(volume).mean() / 500 * 100)
-            self._visual_state["volume"] = min(vol_int, 100)
-            updated = True
+            vol_int = min(int(np.abs(volume).mean() / 500 * 100), 100)
+            if self._visual_state["volume"] != vol_int:
+                self._visual_state["volume"] = vol_int
+                updated = True
 
-        if mode is not None:
+        if mode is not None and self._visual_state["mode"] != mode:
             self._visual_state["mode"] = mode
             updated = True
 
         if updated:
-            self.visual_state_updated.emit(self._visual_state.copy())
+            if self._batch_depth > 0:
+                self._batch_dirty = True
+            else:
+                self.visual_state_updated.emit(self._visual_state.copy())
 
     def update_calibration(self, score: float, rms: float) -> None:
         """Emits real-time audio calibration metrics (openwakeword score and RMS volume)."""

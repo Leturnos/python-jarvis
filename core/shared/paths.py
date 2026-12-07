@@ -159,3 +159,26 @@ def _migrate_legacy_logs(legacy_dir: Path, target_dir: Path) -> None:
                     pass
     except OSError:
         pass
+
+
+def get_user_plugins_dir(app_root: Path | None = None) -> Path:
+    """Returns the dedicated directory for user custom plugins that survives updates.
+
+    - In frozen mode without 'portable.flag', resolves to %APPDATA%/Jarvis/plugins.
+    - In development mode or with 'portable.flag', resolves to app_root/custom_plugins.
+    """
+    base_root = app_root or get_app_root()
+    is_frozen = getattr(sys, "frozen", False)
+    is_portable = (base_root / "portable.flag").exists()
+
+    if is_frozen and not is_portable and "APPDATA" in os.environ:
+        target_dir = Path(os.environ["APPDATA"]) / "Jarvis" / "plugins"
+    else:
+        target_dir = base_root / "custom_plugins"
+
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+
+    return target_dir

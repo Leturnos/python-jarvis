@@ -25,26 +25,28 @@ uv run main.py
 - [ ] **Esperado**: O aplicativo deve ir para a bandeja do sistema (perto do relógio). A primeira vez que for ocultado, deve exibir uma notificação toast no Windows: *"O Jarvis continua rodando em segundo plano."*
 - [ ] Dê dois cliques no ícone do Jarvis no relógio. A janela do painel principal (Dashboard) deve reaparecer.
 - [ ] Clique com o botão direito no ícone da bandeja.
-- [ ] **Esperado**: Visualizar opções como:
-  - *Show Dashboard*
-  - *Listening (Active)*
-  - *On (Suspended)*
-  - *Disable for...* (Submenu com durações 30m, 1h, 3h)
-  - *Autostart*
-  - *Quit*
+- [ ] **Esperado**: Visualizar opções em português:
+  - *Exibir Painel*
+  - *Paleta de Comandos (Ctrl+Shift+P)...*
+  - *Ouvindo (Ativo)*
+  - *Em Espera (Pausado)*
+  - *Silenciar por...* (Submenu com durações *30 minutos*, *1 hora*, *3 horas*)
+  - *Provedor de IA*
+  - *Iniciar com o Windows*
+  - *Sair*
 
 ### 3. Silenciamento Temporário (Mute Timer)
-- [ ] Clique com o botão direito no ícone da bandeja e selecione **Disable for...** -> **30 min**.
+- [ ] Clique com o botão direito no ícone da bandeja e selecione **Silenciar por...** -> **30 minutos**.
 - [ ] **Esperado**:
-  - O status no Dashboard muda para `MUTED` (tema cinza/vermelho).
-  - O processamento de áudio do microfone é desligado.
-  - Uma notificação toast informa que o Jarvis voltará a ouvir após o tempo determinado.
-- [ ] Clique novamente na bandeja e selecione **Listening (Active)** para restabelecer o modo normal.
+  - O status no Dashboard muda para `Silenciado` (`MUTED`).
+  - O processamento de áudio do microfone é pausado.
+  - Uma notificação informa o horário em que o Jarvis voltará a ouvir.
+- [ ] Clique novamente na bandeja e selecione **Ouvindo (Ativo)** para restabelecer o modo normal.
 
 ### 4. Paleta de Comandos (Teclado)
-- [ ] Com o Jarvis ativo, pressione o atalho global `Ctrl + Alt + P`.
+- [ ] Com o Jarvis ativo, pressione o atalho global `Ctrl + Shift + P`.
 - [ ] **Esperado**: A paleta de comandos (barra de pesquisa escura) aparece no centro da tela.
-- [ ] Digite `programar` e navegue com as setas para baixo e para cima.
+- [ ] Digite `abrir vscode` e navegue com as setas para baixo e para cima.
 - [ ] Pressione `Enter` para selecionar. A paleta se fecha e o comando de plugin é acionado.
 
 ### 5. Modo Gamer e Apresentações (Auto-Suspend)
@@ -77,3 +79,23 @@ uv run main.py
 - [ ] Execute algum comando com sucesso.
 - [ ] Diga *"Faz de novo"* ou *"De novo"*. A última ação bem sucedida deve rodar novamente.
 - [ ] Após executar alguns comandos, diga *"Salvar como macro"*. O Jarvis propõe uma macro inteligente contendo os passos anteriores para você salvar.
+
+### 9. Sem Microfone (Bootstrap e Hot-Unplug)
+- [ ] Desative todos os dispositivos de entrada nas Configurações de Som do Windows e inicie o Jarvis.
+- [ ] **Esperado**: O Jarvis abre sem travar, exibe notificação *"Jarvis - Microfone não encontrado"*, mostra status *"Microfone indisponível"* e a Paleta de Comandos (`Ctrl + Shift + P`) funciona normalmente.
+- [ ] Reative ou conecte novamente o microfone.
+- [ ] **Esperado**: Em até ~5 segundos, o status retorna automaticamente para *"Pronto"* sem precisar reiniciar o aplicativo.
+
+### 10. Atualização com Checksum (SHA-256)
+- [ ] Em **Configurações → Sistema**, clique em **Verificar Atualizações** apontando para uma release que contenha `Jarvis-windows-x64.zip` e `SHA256SUMS.txt`.
+- [ ] **Esperado**: O download valida o host HTTPS e o digest SHA-256 antes de extrair e reiniciar.
+- [ ] (Teste negativo) Em uma release sem `SHA256SUMS.txt` ou com checksum adulterado, o download é descartado e uma mensagem de erro de integridade é exibida.
+
+### 11. Plugins do Usuário (Sobrevivência a Atualizações)
+- [ ] Na aba **Plugins**, clique no botão de pasta no cabeçalho.
+- [ ] **Esperado**: Abre `%APPDATA%\Jarvis\plugins` (modo instalado) ou `custom_plugins/` (modo dev/portátil).
+- [ ] Crie um arquivo YAML personalizado (ou sobrescreva um `id` oficial como `devtools`), clique em **Recarregar** na aba **Plugins** e confirme que o novo comando aparece na lista e na Paleta de Comandos.
+
+### 12. Eficiência em Segundo Plano e Jogos Borderless
+- [ ] Minimize o Jarvis para a bandeja e alterne via `Alt + Tab` entre navegador reproduzindo vídeo e jogo em modo janela sem borda.
+- [ ] **Esperado**: Consumo de CPU em repouso próximo de 0%, `Ctrl + Shift + P` e `Ctrl + Alt` continuam responsivos, e bloquear a tela (`Win + L`) suspende e retoma o assistente normalmente ao desbloquear.

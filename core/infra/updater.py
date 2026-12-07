@@ -1,9 +1,12 @@
+import hashlib
+import hmac
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 from collections.abc import Callable
@@ -15,6 +18,24 @@ from core.infra.config import config
 from core.infra.logger_config import logger
 from core.shared.errors import SecurityError
 from core.shared.paths import get_app_root, get_app_version
+
+ALLOWED_UPDATE_HOSTS: frozenset[str] = frozenset(
+    {
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
+
+
+def is_allowed_update_url(url: str) -> bool:
+    """Validates that an update URL uses HTTPS and points to an allowed GitHub host."""
+    if not url or not isinstance(url, str):
+        return False
+    parsed = urllib.parse.urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme.lower() == "https" and host in ALLOWED_UPDATE_HOSTS
 
 
 def normalize_repo(repo: str) -> str:
@@ -51,6 +72,7 @@ class ReleaseInfo:
     asset_name: str
     asset_size: int
     has_update: bool
+    checksum_url: str = ""
 
 
 class UpdateManager:
@@ -94,18 +116,29 @@ class UpdateManager:
             html_url: str = payload.get("html_url", "")
             assets: list[dict[str, object]] = payload.get("assets", [])
 
-            # Locate Windows zip asset
+            # Locate Windows zip asset (preferring names containing 'windows') and SHA256SUMS.txt
             download_url = ""
             asset_name = ""
             asset_size = 0
+            checksum_url = ""
 
+            zip_candidates: list[tuple[bool, str, str, int]] = []
             for asset in assets:
                 name = str(asset.get("name", ""))
-                if "windows" in name.lower() or name.lower().endswith(".zip"):
-                    asset_name = name
-                    download_url = str(asset.get("browser_download_url", ""))
-                    asset_size = int(str(asset.get("size", 0)))
-                    break
+                url = str(asset.get("browser_download_url", ""))
+                if name == "SHA256SUMS.txt":
+                    checksum_url = url
+                    continue
+                if name.lower().endswith(".zip"):
+                    is_windows = "windows" in name.lower()
+                    zip_candidates.append(
+                        (is_windows, name, url, int(str(asset.get("size", 0))))
+                    )
+
+            if zip_candidates:
+                windows_first = [c for c in zip_candidates if c[0]]
+                chosen = windows_first[0] if windows_first else zip_candidates[0]
+                _, asset_name, download_url, asset_size = chosen
 
             latest_parsed = parse_version(tag_name)
             current_parsed = parse_version(self.current_version)
@@ -120,10 +153,45 @@ class UpdateManager:
                 asset_name=asset_name,
                 asset_size=asset_size,
                 has_update=has_update,
+                checksum_url=checksum_url,
             )
         except (URLError, TimeoutError, json.JSONDecodeError, OSError) as e:
             logger.warning(f"Failed to check for updates from {api_url}: {e}")
             return None
+
+    def fetch_expected_sha256(
+        self,
+        checksum_url: str,
+        asset_name: str,
+        timeout: float = 10.0,
+    ) -> str:
+        """Downloads SHA256SUMS.txt from an allowed host and extracts the digest for asset_name."""
+        if not is_allowed_update_url(checksum_url):
+            raise SecurityError(
+                "URL de checksum não confiável. Falha na verificação de integridade da atualização."
+            )
+        req = urllib.request.Request(
+            checksum_url,
+            headers={"User-Agent": f"Jarvis-App-Updater/{self.current_version}"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            final_url = resp.geturl()
+            if not is_allowed_update_url(final_url):
+                raise SecurityError(
+                    "Redirecionamento não confiável ao baixar checksum. Download descartado."
+                )
+            content = resp.read().decode("utf-8", errors="replace")
+
+        target_name = Path(asset_name).name
+        for line in content.splitlines():
+            match = re.match(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$", line)
+            if not match:
+                continue
+            digest, filename = match.group(1).lower(), match.group(2).strip()
+            if filename == asset_name or Path(filename).name == target_name:
+                return digest
+
+        raise SecurityError(f"Checksum ausente para {asset_name}")
 
     def download_asset(
         self,
@@ -133,7 +201,12 @@ class UpdateManager:
         chunk_size: int = 65536,
         timeout: float = 30.0,
     ) -> Path:
-        """Downloads release asset file safely with progress reporting and atomic replace."""
+        """Downloads release asset file safely with host validation, progress reporting and atomic replace."""
+        if not is_allowed_update_url(url):
+            raise SecurityError(
+                "URL de atualização não confiável. Download descartado."
+            )
+
         target = dest_path or (self.temp_dir / "update_package.zip")
         temp_target = target.with_suffix(".tmp")
         req = urllib.request.Request(
@@ -141,25 +214,70 @@ class UpdateManager:
             headers={"User-Agent": f"Jarvis-App-Updater/{self.current_version}"},
         )
 
-        with (
-            urllib.request.urlopen(req, timeout=timeout) as resp,
-            open(temp_target, "wb") as out_file,
-        ):
-            total_size = int(resp.headers.get("Content-Length", 0))
-            downloaded = 0
-            while True:
-                chunk = resp.read(chunk_size)
-                if not chunk:
-                    break
-                out_file.write(chunk)
-                downloaded += len(chunk)
-                if progress_callback:
-                    progress_callback(downloaded, total_size)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                final_url = resp.geturl()
+                if not is_allowed_update_url(final_url):
+                    raise SecurityError(
+                        "Redirecionamento para host não confiável detectado. Download descartado."
+                    )
+                with open(temp_target, "wb") as out_file:
+                    total_size = int(resp.headers.get("Content-Length", 0))
+                    downloaded = 0
+                    while True:
+                        chunk = resp.read(chunk_size)
+                        if not chunk:
+                            break
+                        out_file.write(chunk)
+                        downloaded += len(chunk)
+                        if progress_callback:
+                            progress_callback(downloaded, total_size)
+        except Exception:
+            temp_target.unlink(missing_ok=True)
+            raise
 
         if temp_target.exists():
             os.replace(temp_target, target)
 
         return target
+
+    def download_and_verify(
+        self,
+        release: ReleaseInfo,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ) -> Path:
+        """Downloads a release archive and verifies its SHA-256 digest against SHA256SUMS.txt."""
+        if not release.checksum_url:
+            raise SecurityError(
+                "Falha na verificação de integridade da atualização: arquivo SHA256SUMS.txt ausente."
+            )
+        if not is_allowed_update_url(release.download_url) or not is_allowed_update_url(
+            release.checksum_url
+        ):
+            raise SecurityError(
+                "Falha na verificação de integridade da atualização: host não confiável."
+            )
+
+        expected_digest = self.fetch_expected_sha256(
+            release.checksum_url, release.asset_name
+        )
+        zip_path = self.download_asset(
+            release.download_url, progress_callback=progress_callback
+        )
+
+        hasher = hashlib.sha256()
+        with open(zip_path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                hasher.update(chunk)
+        actual_digest = hasher.hexdigest().lower()
+
+        if not hmac.compare_digest(actual_digest, expected_digest):
+            zip_path.unlink(missing_ok=True)
+            raise SecurityError(
+                "Falha na verificação de integridade da atualização. Download descartado."
+            )
+
+        return zip_path
 
     def extract_archive(self, zip_path: Path, extract_dir: Path | None = None) -> Path:
         """Extracts ZIP release package safely and returns the directory containing updated files."""

@@ -1,10 +1,15 @@
-import logging
+import io
+import math
+import struct
 import time
+import wave
 import winsound
 from concurrent.futures import ThreadPoolExecutor
 from enum import StrEnum
+from functools import lru_cache
+from typing import Any
 
-logger = logging.getLogger(__name__)
+from core.infra.logger_config import logger
 
 
 class CueType(StrEnum):
@@ -16,18 +21,69 @@ class CueType(StrEnum):
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="AudioCueWorker")
 
 
+@lru_cache(maxsize=16)
+def _build_tone_wav(
+    frequency: int,
+    duration_ms: int,
+    volume: float = 0.30,
+    sample_rate: int = 22050,
+    lead_in_ms: int = 35,
+    tail_ms: int = 25,
+) -> bytes:
+    """Synthesizes a smooth mono 16-bit PCM WAV sine chime in memory.
+
+    Includes a short silent lead-in so virtual audio enhancers (such as FxSound)
+    and USB headsets wake their output buffer before the tone attack starts.
+    """
+    freq = max(100, min(int(frequency), 8000))
+    tone_ms = max(40, int(duration_ms))
+    amp = max(0.05, min(float(volume), 1.0)) * 32767.0
+
+    lead_samples = int(sample_rate * max(0, lead_in_ms) / 1000)
+    tone_samples = int(sample_rate * tone_ms / 1000)
+    tail_samples = int(sample_rate * max(0, tail_ms) / 1000)
+    fade_samples = min(tone_samples // 4, int(sample_rate * 0.010))
+
+    pcm = bytearray((lead_samples + tone_samples + tail_samples) * 2)
+    two_pi_f_over_sr = 2.0 * math.pi * freq / sample_rate
+    offset = lead_samples * 2
+    for i in range(tone_samples):
+        env = 1.0
+        if fade_samples > 0:
+            if i < fade_samples:
+                env = 0.5 * (1.0 - math.cos(math.pi * i / fade_samples))
+            elif i >= tone_samples - fade_samples:
+                rem = tone_samples - 1 - i
+                env = 0.5 * (1.0 - math.cos(math.pi * rem / fade_samples))
+        sample = int(amp * env * math.sin(two_pi_f_over_sr * i))
+        struct.pack_into("<h", pcm, offset + i * 2, max(-32768, min(32767, sample)))
+
+    wav_buf = io.BytesIO()
+    with wave.open(wav_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm)
+    return wav_buf.getvalue()
+
+
 def _play_sound_async(frequency: int, duration: int) -> None:
     try:
-        winsound.Beep(frequency, duration)
+        wav_bytes = _build_tone_wav(frequency, duration)
+        winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
     except Exception as e:
-        logger.debug(f"Audio cue playback error: {e}")
+        logger.debug(f"Audio cue PlaySound error ({e}); falling back to winsound.Beep.")
+        try:
+            winsound.Beep(frequency, duration)
+        except Exception as beep_err:
+            logger.debug(f"Audio cue playback error: {beep_err}")
 
 
 class AudioCueManager:
     """Manages debounced non-blocking audio cue sound effects."""
 
-    def __init__(self, config: dict) -> None:
-        self.config = config.get("audio_cues", {})
+    def __init__(self, config: dict[str, Any]) -> None:
+        self.config = config.setdefault("audio_cues", {})
         self.debounce_ms = self.config.get("debounce_ms", 200)
         self.last_cue_time = 0.0
 

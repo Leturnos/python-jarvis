@@ -94,9 +94,12 @@ O bundle completo será gerado em `dist/Jarvis/Jarvis.exe` e o pacote compactado
 
 #### 🔄 Atualizações Automáticas (Auto-Updater)
 O Jarvis possui um sistema de atualização integrado com o GitHub Releases:
-- **Trava Inteligente no Boot:** Verifica novidades em segundo plano sem lentidão e sem popups repetitivos (intervalo mínimo padrão de 24 horas).
+- **Verificação Leve no Boot:** Checa novidades em segundo plano a cada 2 horas (`check_interval_hours: 2.0`), com intervalo mínimo de 24 horas entre notificações repetidas da mesma versão (`notification_cooldown_hours: 24.0`).
+- **Verificação de Integridade (SHA-256):** Antes de extrair ou substituir arquivos, o atualizador valida o host HTTPS (incluindo redirecionamentos do GitHub) e confere o hash do pacote com `SHA256SUMS.txt`.
 - **Respeito ao Usuário:** As opções *"Lembrar Mais Tarde"* (adiamento por 24h) e *"Ignorar Esta Versão"* garantem que você nunca seja interrompido durante seu fluxo de trabalho.
-- **Verificação Manual:** A qualquer momento, acesse a aba **Configurações** no Painel do Jarvis para conferir novidades e atualizar com um clique.
+- **Verificação Manual:** A qualquer momento, acesse a aba **Configurações → Sistema** no Painel do Jarvis para conferir novidades e atualizar com um clique.
+
+> ⚠️ **Aviso do Windows SmartScreen:** Por ser um projeto open-source sem certificado pago de assinatura Authenticode, o Windows pode exibir um aviso na primeira execução do `Jarvis.exe`. Clique em **"Mais informações" → "Executar assim mesmo"**.
 
 ## ⚙️ Configurando o Jarvis
 
@@ -128,10 +131,12 @@ Nós separamos as coisas para facilitar sua vida. Existem três formas principai
      - Defina sua cidade padrão para consultas de clima (ex: `São Paulo`).
    - **Voz do Jarvis (`tts`):** No campo `voice_keyword`, coloque parte do nome da voz que você tem instalada no Windows (ex: "maria", "zira", "david"). Se ele não encontrar a que você pediu, ele tentará usar uma voz em Português automaticamente.
 
-3. **A pasta `plugins/` (Ensinando novas habilidades):**
-   Esqueça código complexo. Para ensinar o Jarvis a abrir seu projeto favorito, crie um arquivo como `devtools.yaml` na pasta `plugins`:
+4. **Pasta de Plugins do Usuário (Ensinando novas habilidades):**
+   Esqueça código complexo. Clique no botão de **pasta** no canto superior direito da aba **Plugins** para abrir sua pasta dedicada de plugins (`%APPDATA%\Jarvis\plugins` no executável instalado ou `custom_plugins/` em modo desenvolvimento/portátil — preservada em todas as atualizações). Para ensinar o Jarvis a abrir seu projeto favorito (ou sobrescrever um plugin padrão usando o mesmo `id`), crie um arquivo YAML como `meu_projeto.yaml`:
 
    ```yaml
+   id: "meu_projeto"
+   name: "Meu Projeto"
    commands:
      - intent: "abrir_projeto_frontend"
        description: "Inicia o servidor e abre o VS Code"
@@ -148,11 +153,11 @@ Nós separamos as coisas para facilitar sua vida. Existem três formas principai
          - type: "type_and_enter"
            text: "npm run dev"
    ```
-   *Salve o arquivo e o Jarvis aprenderá na hora!*
+   *Salve o arquivo e clique em **Recarregar** na aba **Plugins**!*
 
 ## 🚀 Inicialização Automática (Autostart Invisível)
 
-Quer que o Jarvis acorde junto com você? Clique com o botão direito no ícone dele na bandeja do Windows e ative o **Autostart**. Ele fará tudo sozinho e iniciará oculto em segundo plano, consumindo pouquíssima memória.
+Quer que o Jarvis acorde junto com você? Clique com o botão direito no ícone dele na bandeja do Windows e ative **Iniciar com o Windows**. Ele fará tudo sozinho e iniciará oculto em segundo plano, consumindo pouquíssima memória.
 
 ## 🏛️ Arquitetura e Documentação
 

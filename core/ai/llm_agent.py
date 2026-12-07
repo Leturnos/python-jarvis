@@ -100,7 +100,7 @@ class LLMAgent:
         model_name = provider_config.get("model")
 
         if not model_name:
-            model_name = DEFAULT_MODELS.get(active_provider, "gemini-2.5-flash")
+            model_name = DEFAULT_MODELS.get(active_provider, DEFAULT_MODELS["gemini"])
             logger.warning(
                 f"Model configuration for active provider '{active_provider}' is missing. "
                 f"Falling back to default model: '{model_name}'"
@@ -136,7 +136,7 @@ class LLMAgent:
                     logger.info(f"Attempting fallback LLM Provider '{prov_name}'...")
                     model_name = llm_cfg.get("providers", {}).get(prov_name, {}).get(
                         "model"
-                    ) or DEFAULT_MODELS.get(prov_name, "gemini-2.5-flash")
+                    ) or DEFAULT_MODELS.get(prov_name, DEFAULT_MODELS["gemini"])
                     prov_instance = LiteLLMProvider(
                         provider=prov_name, model=model_name
                     )
@@ -172,7 +172,7 @@ class LLMAgent:
                     )
                     model_name = llm_cfg.get("providers", {}).get(prov_name, {}).get(
                         "model"
-                    ) or DEFAULT_MODELS.get(prov_name, "gemini-2.5-flash")
+                    ) or DEFAULT_MODELS.get(prov_name, DEFAULT_MODELS["gemini"])
                     prov_instance = LiteLLMProvider(
                         provider=prov_name, model=model_name
                     )

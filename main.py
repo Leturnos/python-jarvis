@@ -7,18 +7,20 @@ import time
 from typing import Any
 
 import qdarktheme
+import win32api
 import win32con
 import win32gui
+import win32process
 from dotenv import dotenv_values
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 from win32api import GetLastError
 from win32event import CreateMutex
 from winerror import ERROR_ALREADY_EXISTS
 
 from core.audio.audio_cues import AudioCueManager
 from core.audio.audio_engine import (
-    get_audio_stream,
     load_wakeword_model,
+    try_open_audio_stream,
 )
 from core.audio.tts_engine import TTSEngine
 from core.controller import JarvisController
@@ -34,7 +36,7 @@ from core.infra.logger_config import logger
 from core.media.cv_matcher import TemplateMatcher
 from core.media.spotify_automator import SpotifyAutomator
 from core.runtime.monitor import MemoryMonitor
-from core.shared.constants import Timing
+from core.shared.constants import JARVIS_ACTIVATE_MESSAGE_NAME, Timing
 from core.shared.paths import get_app_root
 from core.ui.adapter import JarvisTrayAdapter, JarvisUIAdapter
 from core.ui.app_controller import QtAppController
@@ -56,6 +58,89 @@ def qt_exception_hook(exctype: Any, value: Any, tb: Any) -> None:
 
 
 sys.excepthook = qt_exception_hook
+
+
+def bring_existing_window_to_center(hwnd: int) -> None:
+    """Wakes, centers, and focuses an existing Jarvis window via native Qt message.
+
+    Posting a registered Win32 message lets the owning Qt event loop call
+    ``show_window()`` natively, preventing Qt/HWND visibility desync (frozen UI)
+    when the window was previously hidden to the system tray.
+    """
+    try:
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if pid:
+                ctypes.windll.user32.AllowSetForegroundWindow(int(pid))
+        except Exception:
+            pass
+
+        msg_id = win32gui.RegisterWindowMessage(JARVIS_ACTIVATE_MESSAGE_NAME)
+        win32gui.PostMessage(hwnd, msg_id, 0, 0)
+        return
+    except Exception as e:
+        logger.debug(
+            f"Native activate PostMessage failed for window ({hwnd}): {e}. Falling back to Win32 restore."
+        )
+
+    try:
+        # Fallback for non-Qt windows (e.g. console fallback) or PostMessage failure
+        show_cmd = win32con.SW_RESTORE if win32gui.IsIconic(hwnd) else win32con.SW_SHOW
+        win32gui.ShowWindow(hwnd, show_cmd)
+
+        rect = win32gui.GetWindowRect(hwnd)
+        width = max(1, rect[2] - rect[0])
+        height = max(1, rect[3] - rect[1])
+
+        try:
+            cursor_pos = win32api.GetCursorPos()
+            monitor = win32api.MonitorFromPoint(
+                cursor_pos, win32con.MONITOR_DEFAULTTONEAREST
+            )
+            work_left, work_top, work_right, work_bottom = win32api.GetMonitorInfo(
+                monitor
+            )["Work"]
+        except Exception:
+            work_left, work_top = 0, 0
+            work_right = win32api.GetSystemMetrics(win32con.SM_CXSCREEN)
+            work_bottom = win32api.GetSystemMetrics(win32con.SM_CYSCREEN)
+
+        x = work_left + ((work_right - work_left) - width) // 2
+        y = work_top + ((work_bottom - work_top) - height) // 2
+
+        win32gui.SetWindowPos(
+            hwnd,
+            win32con.HWND_TOP,
+            x,
+            y,
+            0,
+            0,
+            win32con.SWP_NOSIZE | win32con.SWP_SHOWWINDOW,
+        )
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception as e:
+        logger.debug(f"Could not center existing Jarvis window ({hwnd}): {e}")
+        try:
+            win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
+
+def run_controller_loop(
+    controller: Any,
+    stop_event: threading.Event,
+    app_controller: Any,
+) -> None:
+    """Runs JarvisController on a worker thread and triggers shutdown only on unexpected exit."""
+    try:
+        controller.start()
+    except Exception as e:
+        logger.exception(f"Fatal error in JarvisController thread: {e}")
+    finally:
+        # Normal quit/restart sets stop_event on the GUI thread before stopping the loop.
+        if not stop_event.is_set():
+            app_controller.quit_app()
 
 
 def main() -> None:
@@ -118,11 +203,10 @@ def main() -> None:
                 None, app_title
             )
             if hwnd:
-                win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
-                win32gui.SetForegroundWindow(hwnd)
+                bring_existing_window_to_center(hwnd)
 
             logger.info("Jarvis is already running. Bringing it to foreground.")
-            time.sleep(1)
+            time.sleep(0.15)
             sys.exit(0)
 
     is_minimized = "--minimized" in sys.argv or "--hidden" in sys.argv
@@ -155,7 +239,7 @@ def main() -> None:
     plan_builder = PlanBuilder(config)
     audio_cue_manager = AudioCueManager(config)
 
-    pa, stream = get_audio_stream(config)
+    pa, stream = try_open_audio_stream(config)
     dispatcher = ActionDispatcher(
         config,
         step_executor,
@@ -166,16 +250,22 @@ def main() -> None:
     )
     model, loaded_names = load_wakeword_model(config)
 
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+
     if not model:
         logger.error("Failed to load any wakeword models. Exiting.")
+        QMessageBox.critical(
+            None,
+            "Jarvis",
+            "Nenhum modelo de palavra de ativação encontrado na pasta 'models/'. Reinstale o Jarvis.",
+        )
         sys.exit(1)
 
     ui_adapter = JarvisUIAdapter(loaded_names)
     notifier = JarvisNotifier()
     tray_adapter = JarvisTrayAdapter(notifier=notifier)
 
-    app = QApplication(sys.argv)
-    app.setQuitOnLastWindowClosed(False)
     init_security_dialog_manager()
 
     # Initialize dark theme as early as possible to avoid flash of white or bugged colors
@@ -189,6 +279,12 @@ def main() -> None:
         onboarding=onboarding_mode,
         first_run=first_run,
     )
+
+    if stream is None:
+        notifier.notify(
+            title="Jarvis - Microfone não encontrado",
+            message="Conecte um microfone. A Paleta de Comandos (Ctrl+Shift+P) continua disponível.",
+        )
 
     if first_run or not is_minimized:
         app_controller.show_window()
@@ -230,16 +326,11 @@ def main() -> None:
         audio_cue_manager=audio_cue_manager,
     )
 
-    def run_controller_safely() -> None:
-        try:
-            controller.start()
-        except Exception as e:
-            logger.exception(f"Fatal error in JarvisController thread: {e}")
-        finally:
-            # Tell Qt to quit if the backend crashes or stops
-            app_controller.quit_app()
-
-    controller_thread = threading.Thread(target=run_controller_safely, daemon=True)
+    controller_thread = threading.Thread(
+        target=run_controller_loop,
+        args=(controller, stop_event, app_controller),
+        daemon=True,
+    )
     controller_thread.start()
 
     exit_code = app.exec()

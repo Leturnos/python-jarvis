@@ -115,7 +115,7 @@ def test_llm_agent_fallback_default_model(mock_getenv, mock_get_secret):
         config["llm"] = {}
         agent = LLMAgent()
         assert agent.provider.provider == "openrouter"
-        assert agent.provider.model == "openrouter/google/gemini-2.5-flash"
+        assert agent.provider.model == "openrouter/openai/gpt-6-luna"
     finally:
         config["llm"] = original_llm
 

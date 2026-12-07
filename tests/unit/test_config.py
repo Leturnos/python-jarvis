@@ -1,11 +1,16 @@
 from pathlib import Path
-from unittest.mock import mock_open, patch
+from unittest.mock import MagicMock, mock_open, patch
 
+import pytest
 import yaml
 
 from core.infra.config import (
+    _write_yaml_lines_atomic,
     deep_merge,
     load_config,
+    update_yaml_active_provider,
+    update_yaml_bool_setting,
+    update_yaml_voice_mode,
     update_yaml_weather_city,
 )
 
@@ -102,3 +107,101 @@ tools:
     assert 'default_city: "Rio de Janeiro"' in updated_quoted
     parsed = yaml.safe_load(updated_quoted)
     assert parsed["tools"]["weather"]["default_city"] == "Rio de Janeiro"
+
+
+@pytest.fixture
+def patched_cfg_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    cfg = tmp_path / "config.yaml"
+    monkeypatch.setattr(
+        "core.infra.config.get_user_config_path", lambda _root=None: cfg
+    )
+    return cfg
+
+
+def test_update_active_provider_inserts_missing_key(patched_cfg_path: Path):
+    patched_cfg_path.write_text(
+        "llm:\n  providers:\n    gemini:\n      model: x\n", encoding="utf-8"
+    )
+    update_yaml_active_provider("openai")
+    assert (
+        yaml.safe_load(patched_cfg_path.read_text("utf-8"))["llm"]["active_provider"]
+        == "openai"
+    )
+
+
+def test_update_weather_city_inserts_missing_key(patched_cfg_path: Path):
+    patched_cfg_path.write_text(
+        "tools:\n  calculator:\n    enabled: true\n", encoding="utf-8"
+    )
+    update_yaml_weather_city("Curitiba")
+    data = yaml.safe_load(patched_cfg_path.read_text("utf-8"))
+    assert data["tools"]["weather"]["default_city"] == "Curitiba"
+
+
+def test_update_voice_mode_inserts_missing_key(patched_cfg_path: Path):
+    patched_cfg_path.write_text(
+        "voice_activation:\n  volume_multiplier: 1.0\n", encoding="utf-8"
+    )
+    update_yaml_voice_mode("push_to_talk")
+    data = yaml.safe_load(patched_cfg_path.read_text("utf-8"))
+    assert data["voice_activation"]["mode"] == "push_to_talk"
+
+
+def test_update_bool_setting_inserts_missing_key(patched_cfg_path: Path):
+    patched_cfg_path.write_text("voice_activation:\n  mode: hybrid\n", encoding="utf-8")
+    update_yaml_bool_setting(
+        "voice_activation", "lock_screen", False, subsection="auto_suspend"
+    )
+    data = yaml.safe_load(patched_cfg_path.read_text("utf-8"))
+    assert data["voice_activation"]["auto_suspend"]["lock_screen"] is False
+
+
+def test_atomic_write_keeps_original_when_replace_fails(
+    patched_cfg_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    patched_cfg_path.write_text('llm:\n  active_provider: "gemini"\n', encoding="utf-8")
+    monkeypatch.setattr(
+        "core.infra.config.os.replace", MagicMock(side_effect=OSError("locked"))
+    )
+    with pytest.raises(OSError):
+        update_yaml_active_provider("openai")
+    assert 'active_provider: "gemini"' in patched_cfg_path.read_text("utf-8")
+
+
+def test_update_preserves_comments(patched_cfg_path: Path):
+    patched_cfg_path.write_text(
+        '# header\nllm:\n  active_provider: "gemini"  # comment\n', encoding="utf-8"
+    )
+    update_yaml_active_provider("openai")
+    text = patched_cfg_path.read_text("utf-8")
+    assert "# header" in text and "# comment" in text
+
+
+def test_write_yaml_lines_atomic_cleans_up_tmp_file_on_success(tmp_path: Path):
+    target = tmp_path / "config.yaml"
+    _write_yaml_lines_atomic(target, ["a: 1\n"])
+    assert target.read_text("utf-8") == "a: 1\n"
+    assert not target.with_name("config.yaml.tmp").exists()
+
+
+def test_update_yaml_plugin_preset_disabled_list_inserts_and_removes(
+    patched_cfg_path: Path,
+):
+    from core.infra.config import update_yaml_plugin_preset
+
+    patched_cfg_path.write_text(
+        'plugins:\n  enabled_presets:\n    - "devtools"\n', encoding="utf-8"
+    )
+    update_yaml_plugin_preset("meu_projeto", False, list_key="disabled_presets")
+    data = yaml.safe_load(patched_cfg_path.read_text("utf-8"))
+    assert data["plugins"]["disabled_presets"] == ["meu_projeto"]
+    assert data["plugins"]["enabled_presets"] == ["devtools"]
+
+    update_yaml_plugin_preset("meu_projeto", True, list_key="disabled_presets")
+    data_after = yaml.safe_load(patched_cfg_path.read_text("utf-8"))
+    assert data_after["plugins"]["disabled_presets"] == []
+
+    # Re-disabling after emptying must work cleanly
+    update_yaml_plugin_preset("meu_projeto", False, list_key="disabled_presets")
+    data_re_disabled = yaml.safe_load(patched_cfg_path.read_text("utf-8"))
+    assert data_re_disabled["plugins"]["disabled_presets"] == ["meu_projeto"]

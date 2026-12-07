@@ -1,7 +1,10 @@
+import ctypes
+import ctypes.wintypes
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QCloseEvent, QIcon
+import win32gui
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QCursor, QGuiApplication, QIcon, QShowEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -12,7 +15,9 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import SegmentedWidget
 
+from core.shared.constants import JARVIS_ACTIVATE_MESSAGE_NAME
 from core.shared.utils import get_resources_dir
+from core.ui.screen_position import calculate_screen_position
 from core.ui.tabs.history_tab import HistoryTab
 from core.ui.tabs.plugins_tab import PluginsTab
 from core.ui.tabs.settings_tab import SettingsTab
@@ -24,6 +29,7 @@ __all__ = ["CloseTitleButton", "CustomTitleBar", "MainWindow"]
 
 class MainWindow(QMainWindow):
     minimized_to_tray = Signal()
+    activation_requested = Signal()
 
     def __init__(self, ui_adapter: Any) -> None:
         super().__init__()
@@ -31,6 +37,19 @@ class MainWindow(QMainWindow):
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFixedSize(640, 500)
+
+        try:
+            self._activate_msg_id: int = int(
+                win32gui.RegisterWindowMessage(JARVIS_ACTIVATE_MESSAGE_NAME)
+            )
+        except Exception:
+            self._activate_msg_id = 0
+
+        # Ensure a native HWND exists immediately so single-instance wakeup works even under --hidden
+        try:
+            self.winId()
+        except Exception:
+            pass
 
         icon_path = get_resources_dir() / "icon.ico"
         if icon_path.exists():
@@ -95,8 +114,21 @@ class MainWindow(QMainWindow):
 
         shell_layout.addWidget(body_widget, 1)
 
+        self._latest_snapshot: dict[str, Any] | None = None
         self.pivot.setCurrentItem("status")
         ui_adapter.visual_state_updated.connect(self._on_state_updated)
+        self.center_on_screen()
+
+    def center_on_screen(self) -> None:
+        """Centers the main panel on the active cursor screen (or primary screen)."""
+        screen = (
+            QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        )
+        if screen is None:
+            return
+        geo = screen.availableGeometry()
+        target = calculate_screen_position(geo, self.width(), self.height(), "center")
+        self.move(target)
 
     def _add_tab(self, widget: QWidget, route_key: str, title: str) -> None:
         self.stacked_widget.addWidget(widget)
@@ -107,7 +139,28 @@ class MainWindow(QMainWindow):
         )
 
     def _on_state_updated(self, snapshot: dict[str, Any]) -> None:
-        self.status_tab.update_from_snapshot(snapshot)
+        self._latest_snapshot = snapshot
+        if self.isVisible():
+            self.status_tab.update_from_snapshot(snapshot)
+
+    def nativeEvent(self, event_type: Any, message: Any) -> Any:  # noqa: N802
+        if self._activate_msg_id and event_type in (
+            b"windows_generic_MSG",
+            b"windows_dispatcher_MSG",
+        ):
+            try:
+                msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message == self._activate_msg_id:
+                    QTimer.singleShot(0, self.activation_requested.emit)
+                    return True, 0
+            except Exception:
+                pass
+        return super().nativeEvent(event_type, message)
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._latest_snapshot is not None:
+            self.status_tab.update_from_snapshot(self._latest_snapshot)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         event.ignore()

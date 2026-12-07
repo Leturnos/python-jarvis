@@ -1,8 +1,27 @@
 """Creates a clean release ZIP archive of dist/Jarvis for distribution."""
 
+import hashlib
 import sys
 import zipfile
 from pathlib import Path
+
+
+def write_checksums(files: list[Path], output: Path | None = None) -> Path:
+    """Writes sha256sum-compatible checksum lines ('<hex>  <filename>\\n') for the given files."""
+    if not files:
+        raise ValueError("files must contain at least one path")
+
+    target = output or (files[0].parent / "SHA256SUMS.txt")
+    lines: list[str] = []
+    for file_path in files:
+        hasher = hashlib.sha256()
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                hasher.update(chunk)
+        lines.append(f"{hasher.hexdigest()}  {file_path.name}\n")
+
+    target.write_text("".join(lines), encoding="utf-8")
+    return target
 
 
 def get_default_version() -> str:
@@ -60,7 +79,8 @@ def create_release_zip(
                 continue
             rel = path.relative_to(jarvis_dir)
             if rel.parts and rel.parts[0] in exclude_root_dirs:
-                continue
+                if rel.parts[:2] != ("data", "media"):
+                    continue
             if any(part in exclude_anywhere_dirs for part in rel.parts):
                 continue
             arcname = Path("Jarvis") / rel
@@ -76,4 +96,6 @@ def create_release_zip(
 if __name__ == "__main__":
     positional_args = [a for a in sys.argv[1:] if not a.startswith("--")]
     cli_version = positional_args[0] if positional_args else get_default_version()
-    create_release_zip(cli_version)
+    created_zip = create_release_zip(cli_version)
+    checksum_file = write_checksums([created_zip])
+    print(f"Checksums written to: {checksum_file}")
