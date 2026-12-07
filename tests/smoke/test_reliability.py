@@ -144,15 +144,26 @@ def test_internet_down_retry(mock_sleep, mock_fallback, mock_cache_get):
     )
 
 
+@patch("core.llm.litellm_provider.dotenv_values", return_value={})
+@patch("core.llm.litellm_provider.KeyringManager.get_secret", return_value=None)
 @patch("core.ai.llm_agent.llm_cache.get", return_value=None)
 @patch("core.llm.litellm_provider.check_internet_connection_async", return_value=True)
 @patch("core.execution.worker.time.sleep")
 @patch("litellm.completion")
-def test_gemini_rate_limit_429(mock_completion, mock_sleep, mock_net, mock_cache_get):
+def test_gemini_rate_limit_429(
+    mock_completion,
+    mock_sleep,
+    mock_net,
+    mock_cache_get,
+    mock_get_secret,
+    mock_dotenv,
+):
     """Simulates Gemini HTTP 429 Rate Limit error and validates resiliency/backoff."""
     print("\n--- Test 1.3: Gemini Rate Limit (Error 429) ---")
 
     import litellm
+
+    from core.ai.llm_agent import llm_agent
 
     mock_completion.side_effect = litellm.exceptions.RateLimitError(
         message="Rate limit exceeded", llm_provider="gemini", model="gemini-2.5-flash"
@@ -168,21 +179,24 @@ def test_gemini_rate_limit_429(mock_completion, mock_sleep, mock_net, mock_cache
     job = Job(type=JobType.LLM_DYNAMIC, payload=b"mocked audio content")
     job.payload_text = "executar comando complexo remoto"
     job.max_retries = 2
-    task_queue.put(job)
 
-    worker_thread = threading.Thread(
-        target=command_worker,
-        args=(task_queue, dispatcher, notifier, stop_event, worker_busy),
-        daemon=True,
-    )
-    worker_thread.start()
+    with patch.object(llm_agent.provider, "api_key", "test-api-key"):
+        task_queue.put(job)
 
-    task_queue.join()
-    stop_event.set()
-    worker_thread.join(timeout=2.0)
+        worker_thread = threading.Thread(
+            target=command_worker,
+            args=(task_queue, dispatcher, notifier, stop_event, worker_busy),
+            daemon=True,
+        )
+        worker_thread.start()
+
+        task_queue.join()
+        stop_event.set()
+        worker_thread.join(timeout=2.0)
 
     assert job.status == JobStatus.FAILED
     assert job.retries == 2, "The job should have exhausted the 2 retries limit."
+    assert mock_completion.call_count == 2
     print(
         f"[SUCCESS] Rate Limit 429 error handled with complete retries ({job.retries}/2)."
     )
