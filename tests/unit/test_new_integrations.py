@@ -643,3 +643,24 @@ def test_github_tool_pr_status_uses_valid_gh_json_fields(
     )
     assert "currentBranch" not in seen[0][-1]
     assert "number" in seen[0][-1]
+
+
+def test_calendar_tool_handles_uppercase_https_via_validated_opener(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tool = CalendarTool(ics_url="HTTPS://calendar.example.com/feed.ics")
+    mock_resp = MagicMock()
+    mock_resp.read.return_value = b"BEGIN:VCALENDAR\nEND:VCALENDAR"
+    mock_resp.__enter__.return_value = mock_resp
+    mock_opener = MagicMock()
+    mock_opener.open.return_value = mock_resp
+
+    monkeypatch.setattr(tool, "_is_safe_url", lambda _url: True)
+    with patch(
+        "core.tools.calendar_tool.build_validated_https_opener",
+        return_value=mock_opener,
+    ) as mock_builder:
+        content = tool._fetch_ics_content("HTTPS://calendar.example.com/feed.ics")
+
+    mock_builder.assert_called_once()
+    assert "BEGIN:VCALENDAR" in content

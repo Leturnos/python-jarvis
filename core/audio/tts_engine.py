@@ -18,7 +18,12 @@ from phonemizer import phonemize
 from phonemizer.backend.espeak.wrapper import EspeakWrapper
 from piper_onnx import Piper
 
-from core.audio.portaudio_lock import create_pyaudio, terminate_pyaudio
+from core.audio.portaudio_lock import (
+    close_pyaudio_stream,
+    create_pyaudio,
+    open_pyaudio_stream,
+    terminate_pyaudio,
+)
 from core.audio.voice_catalog import DEFAULT_VOICE_ID, get_voice_preset
 from core.audio.voice_dsp import apply_voice_dsp
 from core.audio.voice_manager import VoiceManager
@@ -383,8 +388,7 @@ class TTSEngine:
         self._output_stream_rate = 0
         if stream is not None:
             try:
-                stream.stop_stream()
-                stream.close()
+                close_pyaudio_stream(stream)
             except Exception as e:
                 logger.debug(f"Failed to close cached PyAudio output stream: {e}")
 
@@ -433,7 +437,8 @@ class TTSEngine:
                     ):
                         self._close_output_stream()
                     if self._output_stream is None:
-                        self._output_stream = pa.open(
+                        self._output_stream = open_pyaudio_stream(
+                            pa,
                             format=pa.get_format_from_width(2),
                             channels=1,
                             rate=sample_rate,
@@ -442,7 +447,8 @@ class TTSEngine:
                         self._output_stream_rate = sample_rate
                     stream = self._output_stream
                 else:
-                    stream = pa.open(
+                    stream = open_pyaudio_stream(
+                        pa,
                         format=pa.get_format_from_width(2),
                         channels=1,
                         rate=sample_rate,
@@ -482,8 +488,7 @@ class TTSEngine:
             finally:
                 if not reusable and stream is not None:
                     try:
-                        stream.stop_stream()
-                        stream.close()
+                        close_pyaudio_stream(stream)
                     except Exception:
                         pass
                 elif reusable and (

@@ -296,3 +296,36 @@ def test_notify_partial_failure_uses_portuguese_via_jarvis_notifier() -> None:
             duration=4,
             level="warning",
         )
+
+
+def test_notification_bridge_updates_tray_click_setter_on_tray_routing() -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from core.ui.notifications import (
+        JarvisNotifier,
+        clear_notification_bridge,
+        register_notification_bridge,
+    )
+
+    app = QApplication.instance() or QApplication([])
+    mock_tray = MagicMock()
+    mock_tray.isVisible.return_value = True
+    seen_callbacks: list[object] = []
+    bridge = register_notification_bridge(
+        tray_icon=mock_tray,
+        parent=app,
+        on_tray_click_setter=seen_callbacks.append,
+    )
+    assert bridge is not None
+    try:
+        cb = MagicMock()
+        with patch("core.ui.notifications.is_screen_locked", return_value=False):
+            JarvisNotifier().notify("API", "Sem chave", force_tray=True, on_click=cb)
+            app.processEvents()
+            JarvisNotifier().notify("Aviso", "Sem callback", force_tray=True)
+            app.processEvents()
+
+        assert seen_callbacks == [cb, None]
+        assert mock_tray.showMessage.call_count == 2
+    finally:
+        clear_notification_bridge()

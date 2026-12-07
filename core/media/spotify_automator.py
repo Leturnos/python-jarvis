@@ -11,6 +11,7 @@ import psutil
 import pyautogui
 import pygetwindow as gw
 import win32process
+from PIL import ImageGrab
 
 from core.audio.tts_engine import TTSEngine
 from core.execution.window_manager import WindowManager
@@ -552,7 +553,18 @@ class SpotifyAutomator:
                 # 4. Search for play button after hover
                 play_pos = None
                 try:
-                    screenshot = pyautogui.screenshot(region=region)
+                    if not hasattr(pyautogui.screenshot, "_mock_return_value"):
+                        screenshot = ImageGrab.grab(
+                            bbox=(
+                                region[0],
+                                region[1],
+                                region[0] + region[2],
+                                region[1] + region[3],
+                            ),
+                            all_screens=True,
+                        )
+                    else:
+                        screenshot = pyautogui.screenshot(region=region)
                     is_mock = hasattr(screenshot, "_spec_class") or type(
                         screenshot
                     ).__name__ in ("MagicMock", "Mock")

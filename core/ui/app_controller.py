@@ -4,6 +4,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,7 @@ from core.ui.main_window import MainWindow
 from core.ui.notifications import (
     JarvisNotifier,
     clear_notification_bridge,
+    register_api_settings_callback,
     register_notification_bridge,
 )
 from core.ui.voice_overlay import VoiceOverlayHUD
@@ -122,7 +124,12 @@ class QtAppController(QObject):
                 self.main_window.setStyleSheet(f.read())
 
         self._setup_tray()
-        register_notification_bridge(tray_icon=self.tray_icon, parent=self.app)
+        register_notification_bridge(
+            tray_icon=self.tray_icon,
+            parent=self.app,
+            on_tray_click_setter=self._set_tray_click_callback,
+        )
+        register_api_settings_callback(self.open_api_key_settings)
 
         if onboarding:
             self.show_window()
@@ -463,9 +470,10 @@ class QtAppController(QObject):
         if not KeyringManager.validate_provider_key(provider):
             JarvisNotifier().notify(
                 "Jarvis",
-                f"Chave de API de {prov_label} não configurada.",
-                duration=3,
+                f"Chave de API de {prov_label} não configurada. Clique para configurar.",
+                duration=4,
                 level="warning",
+                on_click=partial(self.open_api_key_settings, provider),
             )
             self._update_menu_states()
             return
@@ -517,9 +525,10 @@ class QtAppController(QObject):
         else:
             JarvisNotifier().notify(
                 "Jarvis",
-                f"Falha na conexão ou chave inválida para {prov_label}.",
-                duration=4,
+                f"Falha na conexão ou chave inválida para {prov_label}. Clique para configurar.",
+                duration=5,
                 level="warning",
+                on_click=partial(self.open_api_key_settings, provider),
             )
         self._update_menu_states()
 
@@ -810,9 +819,6 @@ class QtAppController(QObject):
             except Exception as e:
                 logger.debug(f"Could not update settings tab on notification: {e}")
 
-        if hasattr(self, "tray_icon") and self.tray_icon:
-            self._active_tray_click_cb = self._on_update_tray_message_clicked
-
         if (
             hasattr(self, "main_window")
             and self.main_window
@@ -825,6 +831,8 @@ class QtAppController(QObject):
                 duration=9000,
             )
         else:
+            if hasattr(self, "tray_icon") and self.tray_icon:
+                self._active_tray_click_cb = self._on_update_tray_message_clicked
             JarvisNotifier().notify(
                 f"Jarvis — Nova Versão {info.version}",
                 "Uma nova versão está disponível. Clique para abrir as configurações e atualizar.",
@@ -832,6 +840,33 @@ class QtAppController(QObject):
                 level="info",
                 on_click=self._on_update_tray_message_clicked,
             )
+
+    def _set_tray_click_callback(self, callback: Callable[[], None] | None) -> None:
+        self._active_tray_click_cb = callback
+
+    def open_api_key_settings(self, provider: str | None = None) -> None:
+        """Opens Settings > AI sub-tab and focuses the API key input field."""
+        self.show_window()
+        self.main_window.pivot.setCurrentItem("settings")
+        self.main_window.stacked_widget.setCurrentWidget(self.main_window.settings_tab)
+        settings_tab = self.main_window.settings_tab
+        if hasattr(settings_tab, "sub_pivot") and hasattr(settings_tab, "pane_ai_keys"):
+            try:
+                settings_tab.sub_pivot.setCurrentItem("ai_keys")
+                settings_tab.sub_stack.setCurrentWidget(settings_tab.pane_ai_keys)
+            except Exception:
+                pass
+        if (
+            provider
+            and hasattr(settings_tab, "providers")
+            and hasattr(settings_tab, "provider_combo")
+            and provider in settings_tab.providers
+        ):
+            settings_tab.provider_combo.setCurrentIndex(
+                settings_tab.providers.index(provider)
+            )
+        if hasattr(settings_tab, "api_key_input"):
+            settings_tab.api_key_input.setFocus()
 
     def _on_tray_message_clicked(self) -> None:
         cb = self._active_tray_click_cb

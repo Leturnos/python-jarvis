@@ -12,6 +12,7 @@ import pyaudio
 from openwakeword.model import Model
 
 from core.audio.portaudio_lock import (
+    close_pyaudio_stream,
     create_pyaudio,
     enumerate_pyaudio_devices,
     open_pyaudio_stream,
@@ -273,11 +274,7 @@ def safe_reset_audio(
     logger.info("Performing hard reset of the audio engine...")
     if stream is not None:
         try:
-            stream.stop_stream()
-        except Exception as e:
-            logger.error(f"Error stopping audio stream during cleanup: {e}")
-        try:
-            stream.close()
+            close_pyaudio_stream(stream)
         except Exception as e:
             logger.error(f"Error closing audio stream during cleanup: {e}")
     if pa is not None:

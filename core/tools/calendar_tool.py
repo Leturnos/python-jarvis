@@ -211,7 +211,8 @@ class CalendarTool(BaseTool):
     def _fetch_ics_content(self, source: str) -> str:
         clean_source = source.strip()
 
-        if clean_source.startswith(("http://", "https://")):
+        lower_source = clean_source.lower()
+        if lower_source.startswith(("http://", "https://")):
             if not self._is_safe_url(clean_source):
                 raise SecurityError(
                     f"URL de agenda não permitida ou insegura: {clean_source}"
@@ -222,7 +223,7 @@ class CalendarTool(BaseTool):
                 headers={"User-Agent": "Jarvis-Calendar/1.0 (Windows NT 10.0)"},
             )
             max_bytes = 5 * 1024 * 1024
-            if clean_source.startswith("https://"):
+            if lower_source.startswith("https://"):
                 opener = build_validated_https_opener(
                     self._is_safe_url, max_redirects=5
                 )

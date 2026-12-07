@@ -615,12 +615,28 @@ def test_worker_thread_speaks_on_llm_auth_and_quota_errors(
         lambda o, n, c: stop_worker() if n == JarvisState.IDLE else None
     )
 
-    command_worker(task_queue, mock_dispatcher, mock_notifier, stop_event, worker_busy)
+    from core.ui.notifications import register_api_settings_callback
+
+    api_cb = MagicMock()
+    register_api_settings_callback(api_cb)
+    try:
+        command_worker(
+            task_queue, mock_dispatcher, mock_notifier, stop_event, worker_busy
+        )
+    finally:
+        register_api_settings_callback(None)
 
     assert job_auth.status == JobStatus.FAILED
     assert job_auth.retries == 0
     mock_dispatcher.tts_engine.speak.assert_called_with(
         "Chave de API inválida ou não configurada."
+    )
+    mock_notifier.notify.assert_called_with(
+        "Jarvis — Chave de API necessária",
+        "Chave de API inválida ou não configurada. Clique para abrir as configurações de IA.",
+        duration=6,
+        level="warning",
+        on_click=api_cb,
     )
 
     # 2. Test Quota Exhausted Error (Rate limit with status_code == 429)

@@ -17,6 +17,7 @@ from core.llm import LLMAuthenticationError, LLMRateLimitError
 from core.plugins.plugin_manager import plugin_manager
 from core.runtime.state import JarvisState, state_manager
 from core.shared.errors import BusinessError, TechnicalError
+from core.ui.notifications import get_api_settings_callback
 
 # Singleton for the worker session
 resolver = CommandResolver()
@@ -346,6 +347,21 @@ def command_worker(
                             dispatcher.tts_engine.speak(
                                 "Chave de API inválida ou não configurada."
                             )
+                            if notifier is not None:
+                                api_cb = get_api_settings_callback()
+                                try:
+                                    notifier.notify(
+                                        "Jarvis — Chave de API necessária",
+                                        "Chave de API inválida ou não configurada. Clique para abrir as configurações de IA.",
+                                        duration=6,
+                                        level="warning",
+                                        on_click=api_cb,
+                                    )
+                                except TypeError:
+                                    notifier.notify(
+                                        "Jarvis — Chave de API necessária",
+                                        "Chave de API inválida ou não configurada. Abra Configurações → IA.",
+                                    )
                         else:
                             dispatcher.tts_engine.speak(
                                 "Desculpe, estou sem cota ou créditos no provedor de IA no momento."
