@@ -290,3 +290,302 @@ def test_dispatch_sleep_and_mute_commands(dispatcher: Any) -> None:
         success_mute = dispatcher.dispatch("silenciar")
         assert success_mute is True
         assert state_manager.get_state() == JarvisState.MUTED
+
+
+def test_handle_and_handle_dynamic_route_through_handle_plan(dispatcher, mock_config):
+    from core.execution.plan_builder import PlanBuilder
+
+    real_builder = PlanBuilder(mock_config)
+    dispatcher.plan_builder = real_builder
+    mock_config["wakewords"]["medium_cmd"] = {
+        "action": "system",
+        "risk_level": "medium",
+        "commands": ["echo hello"],
+    }
+
+    dispatcher.handle_plan = MagicMock(return_value=True)
+    dispatcher.execute_plan = MagicMock(return_value=True)
+
+    dispatcher.handle("medium_cmd")
+    assert dispatcher.handle_plan.call_count == 1
+    assert dispatcher.execute_plan.call_count == 0
+
+    dispatcher.handle_dynamic(
+        {"action": "system", "risk_level": "medium", "commands": ["echo dyn"]}
+    )
+    assert dispatcher.handle_plan.call_count == 2
+    assert dispatcher.execute_plan.call_count == 0
+
+
+def test_handle_plan_logs_blocked_denied_and_exception(dispatcher):
+    blocked_plan = ExecutionPlan(
+        intent="catastrophic",
+        explanation="Delete disk",
+        steps=[
+            ExecutionStep(
+                type=StepType.COMMAND,
+                payload={"command": "rm -rf /"},
+                step_risk=RiskLevel.SAFE,
+            )
+        ],
+        global_risk=RiskLevel.SAFE,
+    )
+    with patch("core.execution.dispatcher.history_manager.log_execution") as mock_log:
+        assert dispatcher.handle_plan(blocked_plan) is False
+        assert mock_log.call_args.args[4] == "blocked"
+
+    medium_plan = ExecutionPlan(
+        intent="run_script",
+        explanation="Run script",
+        steps=[
+            ExecutionStep(
+                type=StepType.COMMAND,
+                payload={"command": "echo hi"},
+                step_risk=RiskLevel.MEDIUM,
+            )
+        ],
+        global_risk=RiskLevel.MEDIUM,
+    )
+    dispatcher._confirm_dry_run = MagicMock(return_value=False)
+    with patch("core.execution.dispatcher.history_manager.log_execution") as mock_log:
+        assert dispatcher.handle_plan(medium_plan) is False
+        assert mock_log.call_args.args[4] == "denied"
+
+    dispatcher.step_executor.execute_step.side_effect = RuntimeError("boom")
+    with patch("core.execution.dispatcher.history_manager.log_execution") as mock_log:
+        assert dispatcher.execute_plan(medium_plan) is False
+        assert mock_log.call_args.args[4] == "failed"
+
+
+def test_handle_tool_call_git_commit_confirmation_copy_and_return_value(dispatcher):
+    # 1. Direct git commit tool_call denied -> never calls execute_tool, returns False
+    action_commit = {
+        "type": "tool_call",
+        "tool_name": "git",
+        "parameters": {"action": "commit", "workspace": ".", "message": "feat: test"},
+        "explanation": "Commitar",
+    }
+    dispatcher._confirm_dry_run = MagicMock(return_value=False)
+    with (
+        patch("core.execution.dispatcher.tool_registry.execute_tool") as mock_exec,
+        patch("core.execution.dispatcher.history_manager.log_execution") as mock_log,
+    ):
+        res = dispatcher.handle_tool_call("commita", action_commit)
+        assert res is False
+        mock_exec.assert_not_called()
+        assert mock_log.call_args.args[4] == "denied"
+
+    # 2. Direct git commit approved -> passes authorized=True on copy, replay JSON omits authorized
+    dispatcher._confirm_dry_run = MagicMock(return_value=True)
+    with (
+        patch(
+            "core.execution.dispatcher.tool_registry.execute_tool",
+            return_value={"success": True, "output": "ok"},
+        ) as mock_exec,
+        patch(
+            "core.execution.dispatcher.llm_agent.synthesize_tool_response",
+            return_value={"type": "chat", "message": "Commit feito."},
+        ),
+        patch("core.execution.dispatcher.history_manager.log_execution") as mock_log,
+    ):
+        res = dispatcher.handle_tool_call("commita", action_commit)
+        assert res is True
+        assert mock_exec.call_args.kwargs.get("authorized") is True
+        assert "authorized" not in action_commit["parameters"]
+        logged_action_json = mock_log.call_args.kwargs["action_json"]
+        assert '"authorized"' not in logged_action_json
+
+    # 3. Synthesized action rejected/blocked -> handle_tool_call returns False (handle_plan result)
+    action_diff = {
+        "type": "tool_call",
+        "tool_name": "git",
+        "parameters": {"action": "diff", "workspace": "."},
+    }
+    with (
+        patch(
+            "core.execution.dispatcher.tool_registry.execute_tool",
+            return_value={"success": True, "output": "+ diff"},
+        ),
+        patch(
+            "core.execution.dispatcher.llm_agent.synthesize_tool_response",
+            return_value={
+                "type": "action",
+                "intent": "git_commit",
+                "global_risk": "medium",
+                "steps": [
+                    {
+                        "type": "tool",
+                        "step_risk": "medium",
+                        "tool_name": "git",
+                        "parameters": {
+                            "action": "commit",
+                            "workspace": ".",
+                            "message": "feat: x",
+                        },
+                    }
+                ],
+            },
+        ),
+        patch.object(dispatcher, "handle_plan", return_value=False),
+    ):
+        assert dispatcher.handle_tool_call("gera commit", action_diff) is False
+
+
+def test_handle_plan_preserves_window_state_through_prompt_guard(dispatcher):
+    plan = ExecutionPlan(
+        intent="open_layout",
+        explanation="Abrir notepad à esquerda",
+        steps=[
+            ExecutionStep(
+                type=StepType.OPEN_APP,
+                payload={"target": "notepad.exe", "window_state": "snap_left"},
+                step_risk=RiskLevel.SAFE,
+            )
+        ],
+        global_risk=RiskLevel.SAFE,
+    )
+    dispatcher.step_executor.execute_step = MagicMock(return_value=True)
+    assert dispatcher.handle_plan(plan) is True
+    executed_step = dispatcher.step_executor.execute_step.call_args.args[0]
+    assert executed_step.payload.get("window_state") == "snap_left"
+
+
+def test_handle_plan_git_commit_end_to_end_when_dry_run_disabled(dispatcher):
+    dispatcher.config = {"dry_run": {"enabled": False}}
+    plan = ExecutionPlan(
+        intent="git_commit",
+        explanation="Realizar commit",
+        steps=[
+            ExecutionStep(
+                type=StepType.TOOL,
+                payload={
+                    "tool_name": "git",
+                    "parameters": {
+                        "action": "commit",
+                        "workspace": ".",
+                        "message": "feat: end-to-end",
+                        "authorized": True,
+                    },
+                },
+                step_risk=RiskLevel.MEDIUM,
+                description="Commitar alterações",
+            )
+        ],
+        global_risk=RiskLevel.MEDIUM,
+    )
+
+    dispatcher._confirm_dry_run = MagicMock(return_value=True)
+    dispatcher.step_executor.execute_step = MagicMock(return_value=True)
+
+    with patch("core.execution.dispatcher.history_manager.log_execution") as mock_log:
+        result = dispatcher.handle_plan(plan)
+
+    assert result is True
+    dispatcher._confirm_dry_run.assert_called_once()
+    executed_step = dispatcher.step_executor.execute_step.call_args.args[0]
+    assert executed_step.payload["parameters"]["authorized"] is True
+    logged_action_json = mock_log.call_args.kwargs["action_json"]
+    assert '"authorized"' not in logged_action_json
+
+
+def test_execute_plan_authorized_flag_is_isolated_per_thread(dispatcher):
+    import threading
+
+    dispatcher.config = {"dry_run": {"enabled": False}}
+    dispatcher._confirm_dry_run = MagicMock(return_value=True)
+
+    thread_a_entered = threading.Event()
+    allow_thread_a_continue = threading.Event()
+    thread_b_steps: list[ExecutionStep] = []
+    thread_a_steps: list[ExecutionStep] = []
+
+    def step_exec_side_effect(step: ExecutionStep) -> bool:
+        if step.type == StepType.WAIT:
+            thread_a_entered.set()
+            assert allow_thread_a_continue.wait(timeout=3.0)
+            return True
+        if threading.current_thread().name == "thread_b":
+            thread_b_steps.append(step)
+        else:
+            thread_a_steps.append(step)
+        return True
+
+    dispatcher.step_executor.execute_step = MagicMock(side_effect=step_exec_side_effect)
+
+    plan_a = ExecutionPlan(
+        intent="git_commit",
+        explanation="Commit A",
+        steps=[
+            ExecutionStep(type=StepType.WAIT, payload={"duration": 0.01}),
+            ExecutionStep(
+                type=StepType.TOOL,
+                payload={
+                    "tool_name": "git",
+                    "parameters": {
+                        "action": "commit",
+                        "workspace": ".",
+                        "message": "feat: from thread A",
+                    },
+                },
+                step_risk=RiskLevel.MEDIUM,
+            ),
+        ],
+        global_risk=RiskLevel.MEDIUM,
+    )
+    direct_plan_b = ExecutionPlan(
+        intent="git_commit",
+        explanation="Direct unauthorized commit B",
+        steps=[
+            ExecutionStep(
+                type=StepType.TOOL,
+                payload={
+                    "tool_name": "git",
+                    "parameters": {
+                        "action": "commit",
+                        "workspace": ".",
+                        "message": "feat: direct B",
+                    },
+                },
+                step_risk=RiskLevel.MEDIUM,
+            )
+        ],
+        global_risk=RiskLevel.MEDIUM,
+    )
+    safe_plan_b = ExecutionPlan(
+        intent="open_safe",
+        explanation="Safe B",
+        steps=[
+            ExecutionStep(
+                type=StepType.OPEN_APP,
+                payload={"target": "Spotify"},
+                step_risk=RiskLevel.SAFE,
+            )
+        ],
+        global_risk=RiskLevel.SAFE,
+    )
+
+    results: dict[str, bool] = {}
+
+    def run_a() -> None:
+        with patch("core.execution.dispatcher.history_manager.log_execution"):
+            results["a"] = dispatcher.handle_plan(plan_a)
+
+    def run_b() -> None:
+        assert thread_a_entered.wait(timeout=3.0)
+        with patch("core.execution.dispatcher.history_manager.log_execution"):
+            results["b_direct"] = dispatcher.execute_plan(direct_plan_b)
+            results["b_safe"] = dispatcher.handle_plan(safe_plan_b)
+        allow_thread_a_continue.set()
+
+    t_a = threading.Thread(target=run_a, name="thread_a")
+    t_b = threading.Thread(target=run_b, name="thread_b")
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=5.0)
+    t_b.join(timeout=5.0)
+
+    assert results == {"a": True, "b_direct": True, "b_safe": True}
+    assert len(thread_b_steps) == 2
+    assert "authorized" not in thread_b_steps[0].payload["parameters"]
+    assert len(thread_a_steps) == 1
+    assert thread_a_steps[0].payload["parameters"].get("authorized") is True

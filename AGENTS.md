@@ -22,10 +22,12 @@ O projeto segue uma estrutura de domínios dentro do módulo `core/` para facili
   - **`infra/`**: Configurações, Logging e Gerenciamento de Segredos.
   - **`runtime/`**: Estado Global (`JarvisState`), monitoramento e rate limiting.
   - **`plugins/`**: Carregamento dinâmico de comandos DSL e macros.
+  - **`security/`**: Sandbox de caminhos (`PathGuard`) e validações de acesso ao workspace.
+  - **`tools/`**: Ferramentas nativas (`ToolRegistry`) de clima, finanças, portas dev, notas, agenda, clipboard, timers, YouTube, busca web, projeto e Git/GitHub.
   - **`ui/`**: Componentes gráficos modernos baseados em **PySide6 / Qt**.
   - **`persistence/`**: Histórico de execução e métricas (SQLite).
   - **`shared/`**: Funções utilitárias e definições de erros.
-- **Interface Gráfica (UI):** Baseada em **PySide6 / PyQt-Fluent-Widgets** e **qdarktheme**, provendo Command Palette global e ícone na bandeja via `QSystemTrayIcon`.
+- **Interface Gráfica (UI):** Baseada em **PySide6 / pyside6-fluent-widgets** e **qdarktheme**, provendo Command Palette global e ícone na bandeja via `QSystemTrayIcon`.
 
 ## 🛠️ Stack Tecnológica
 - **Linguagem:** Python 3.13+
@@ -50,8 +52,8 @@ O projeto segue uma estrutura de domínios dentro do módulo `core/` para facili
 7. **Idioma:**
    - Interação com usuário e textos de interface gráfica: Português do Brasil.
    - Código, comentários e documentação técnica: Inglês.
-8. **Resolução Portável de Caminhos (`get_app_root`):**
-   - **Regra:** Sempre use `core.shared.paths.get_app_root()` para resolver caminhos do projeto (arquivos `config.yaml`, pastas `models/`, `plugins/`, `resources/`, logs e bancos SQLite). Nunca use `os.getcwd()` nem caminhos relativos de `__file__` sem suporte a `sys.frozen`, pois o aplicativo deve funcionar perfeitamente quando compilado para binário único/one-folder.
+8. **Resolução Portável de Caminhos (`get_app_root` vs `%APPDATA%`):**
+   - **Regra:** Use `core.shared.paths.get_app_root()` para ativos somente-leitura empacotados com o aplicativo (`models/`, `plugins/` embutidos, `resources/`, `data/media/`, `pyproject.toml`). Para dados mutáveis do usuário que devem sobreviver a atualizações (quando empacotado sem `portable.flag`), use os helpers dedicados de `%APPDATA%\Jarvis`: `get_user_config_path()` (`config.yaml`), `get_user_data_dir()` (`history.db`, `llm_cache.db`, `.first_run_completed`), `get_log_dir()` (`logs/`) e `get_user_plugins_dir()` (`plugins/` do usuário ou `custom_plugins/`). Nunca use `os.getcwd()` nem caminhos relativos de `__file__` sem suporte a `sys.frozen`.
 9. **Desacoplamento de Logs e Caminhos:**
    - **Regra:** O módulo `core.shared.paths` não deve importar `logger` nem módulos de alto nível para evitar dependências circulares durante a inicialização do `setup_logger()`.
 

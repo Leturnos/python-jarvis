@@ -130,3 +130,38 @@ def test_get_user_plugins_dir_dev_uses_app_root(tmp_path, monkeypatch):
     result = get_user_plugins_dir(app_dir)
     assert result == app_dir / "custom_plugins"
     assert result.exists()
+
+
+def test_migrate_legacy_data_skips_wal_when_target_db_already_exists(tmp_path):
+    from core.shared.paths import _migrate_legacy_data
+
+    legacy, target = tmp_path / "legacy", tmp_path / "target"
+    legacy.mkdir()
+    target.mkdir()
+    (legacy / "history.db").write_bytes(b"old_db")
+    (legacy / "history.db-wal").write_bytes(b"stale_wal")
+    (legacy / "history.db-shm").write_bytes(b"stale_shm")
+    (target / "history.db").write_bytes(b"new_active_db")
+    _migrate_legacy_data(legacy, target)
+    assert (target / "history.db").read_bytes() == b"new_active_db"
+    assert not (target / "history.db-wal").exists()
+    assert not (target / "history.db-shm").exists()
+
+
+def test_migrate_legacy_data_copies_wal_when_primary_db_migrated(tmp_path):
+    from core.shared.paths import _migrate_legacy_data
+
+    legacy, target = tmp_path / "legacy", tmp_path / "target"
+    legacy.mkdir()
+    target.mkdir()
+    (legacy / "history.db").write_bytes(b"old_db")
+    (legacy / "history.db-wal").write_bytes(b"old_wal")
+    (legacy / "history.db-shm").write_bytes(b"old_shm")
+    # Orphan WAL without primary DB must not be copied
+    (legacy / "llm_cache.db-wal").write_bytes(b"orphan_wal")
+
+    _migrate_legacy_data(legacy, target)
+    assert (target / "history.db").read_bytes() == b"old_db"
+    assert (target / "history.db-wal").read_bytes() == b"old_wal"
+    assert (target / "history.db-shm").read_bytes() == b"old_shm"
+    assert not (target / "llm_cache.db-wal").exists()

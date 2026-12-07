@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -7,6 +8,20 @@ from typing import Any
 from core.infra.config import config
 from core.infra.logger_config import logger
 from core.shared.paths import get_user_data_dir
+
+_PREF_LOCKS_GUARD = threading.Lock()
+_PREF_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _get_state_file_lock(state_file: Path) -> threading.RLock:
+    """Returns a module-level re-entrant lock shared across instances targeting the same file."""
+    resolved = state_file.resolve()
+    with _PREF_LOCKS_GUARD:
+        lock = _PREF_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.RLock()
+            _PREF_LOCKS[resolved] = lock
+        return lock
 
 
 class UpdatePreferenceManager:
@@ -40,7 +55,7 @@ class UpdatePreferenceManager:
                 update_cfg.get("notification_cooldown_hours", 24.0)
             )
 
-        self._lock = threading.Lock()
+        self._lock = _get_state_file_lock(self.state_file)
         self.last_check_timestamp: float = 0.0
         self.last_notified_timestamp: float = 0.0
         self.last_notified_version: str | None = None
@@ -78,6 +93,9 @@ class UpdatePreferenceManager:
     def _save(self) -> None:
         """Writes current state to disk atomically."""
         with self._lock:
+            temp_file = self.state_file.with_name(
+                f"{self.state_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            )
             try:
                 self.state_file.parent.mkdir(parents=True, exist_ok=True)
                 data = {
@@ -87,20 +105,20 @@ class UpdatePreferenceManager:
                     "dismissed_until": self.dismissed_until,
                     "dismissed_version": self.dismissed_version,
                 }
-                temp_file = self.state_file.with_suffix(".tmp")
-                temp_file.write_text(
-                    json.dumps(data, indent=2, ensure_ascii=False),
-                    encoding="utf-8",
-                )
+                with open(temp_file, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
                 temp_file.replace(self.state_file)
             except Exception as e:
+                temp_file.unlink(missing_ok=True)
                 logger.error(f"Failed to persist update preferences: {e}")
 
     def can_check_on_boot(self, now: float | None = None) -> bool:
         """Returns True if enough time has passed since the last background boot check."""
-        self._load()
         current_time = time.time() if now is None else now
         with self._lock:
+            self._load()
             elapsed_seconds = current_time - self.last_check_timestamp
             required_interval_seconds = self.check_interval_hours * 3600.0
             return elapsed_seconds >= required_interval_seconds
@@ -113,9 +131,9 @@ class UpdatePreferenceManager:
         2. The user requested 'Not now' (snooze) and the snooze period has not elapsed yet.
         3. A notification for this exact version was already displayed within the cooldown window.
         """
-        self._load()
         current_time = time.time() if now is None else now
         with self._lock:
+            self._load()
             if self.dismissed_version and self.dismissed_version == version:
                 return False
             if current_time < self.dismissed_until:
@@ -128,39 +146,39 @@ class UpdatePreferenceManager:
 
     def record_check(self, timestamp: float | None = None) -> None:
         """Records that an update check just completed."""
-        self._load()
         current_time = time.time() if timestamp is None else timestamp
         with self._lock:
+            self._load()
             self.last_check_timestamp = current_time
-        self._save()
+            self._save()
 
     def record_notification(self, version: str, timestamp: float | None = None) -> None:
         """Records that a notification was shown for a specific version."""
-        self._load()
         current_time = time.time() if timestamp is None else timestamp
         with self._lock:
+            self._load()
             self.last_notified_timestamp = current_time
             self.last_notified_version = version
-        self._save()
+            self._save()
 
     def snooze(self, hours: float = 24.0, now: float | None = None) -> None:
         """Snoozes update popups/notifications for the given number of hours."""
-        self._load()
         current_time = time.time() if now is None else now
         with self._lock:
+            self._load()
             self.dismissed_until = current_time + (hours * 3600.0)
-        self._save()
+            self._save()
 
     def dismiss_version(self, version: str) -> None:
         """Permanently skips notifications for this specific version until a newer version is released."""
-        self._load()
         with self._lock:
+            self._load()
             self.dismissed_version = version
-        self._save()
+            self._save()
 
     def reset_dismissed_version(self) -> None:
         """Resets dismissed version to allow future notifications."""
-        self._load()
         with self._lock:
+            self._load()
             self.dismissed_version = None
-        self._save()
+            self._save()

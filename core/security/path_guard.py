@@ -6,6 +6,12 @@ from core.infra.logger_config import logger
 from core.shared.errors import SecurityError
 from core.shared.paths import get_app_root
 
+_RESERVED_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
 
 class PathGuard:
     """Validates filesystem paths against configured workspace boundaries.
@@ -33,8 +39,10 @@ class PathGuard:
                 self._workspaces.append(get_app_root().resolve())
 
     def _add_workspace(self, workspace: str | Path) -> None:
-        expanded = os.path.expandvars(str(workspace))
-        p = Path(expanded).expanduser().resolve()
+        raw = Path(workspace).expanduser()
+        # Relative entries are anchored to the app root, never to the CWD,
+        # which can be C:\Windows\System32 when launched via autostart.
+        p = (raw if raw.is_absolute() else get_app_root() / raw).resolve()
         if p not in self._workspaces:
             self._workspaces.append(p)
 
@@ -57,8 +65,11 @@ class PathGuard:
         Raises:
             SecurityError: If path attempts traversal outside allowed workspaces.
         """
-        raw_str = os.path.expandvars(str(path))
-        raw_path = Path(raw_str).expanduser()
+        raw_str = str(path)
+        self._reject_unsafe_syntax(raw_str)
+        raw_path = Path(raw_str)
+        if raw_path.drive and not raw_path.is_absolute():
+            raise SecurityError(f"Drive-relative path '{path}' is not allowed.")
 
         if not raw_path.is_absolute():
             base = Path(base_dir).resolve() if base_dir else get_app_root().resolve()
@@ -78,6 +89,19 @@ class PathGuard:
             f"which is not within allowed workspaces: {[str(w) for w in self._workspaces]}"
         )
         raise SecurityError(f"Path '{path}' is not within any allowed workspace.")
+
+    @staticmethod
+    def _reject_unsafe_syntax(raw_str: str) -> None:
+        """Rejects null bytes, NTFS alternate data streams and DOS device names."""
+        if "\x00" in raw_str:
+            raise SecurityError("Path contains a null byte.")
+        drive, rest = os.path.splitdrive(raw_str)
+        if ":" in rest:
+            raise SecurityError(f"Path '{raw_str}' contains an invalid ':' (ADS).")
+        for part in rest.replace("\\", "/").split("/"):
+            stem = part.split(".", 1)[0].rstrip(" ").upper()
+            if stem in _RESERVED_DEVICE_NAMES:
+                raise SecurityError(f"Reserved Windows device name in '{raw_str}'.")
 
     def is_safe_path(
         self, path: str | Path, base_dir: str | Path | None = None

@@ -54,17 +54,17 @@ def create_release_zip(
     if not jarvis_dir.exists():
         raise FileNotFoundError(f"Directory not found: {jarvis_dir}")
 
-    if versioned_name or "--versioned" in sys.argv:
+    if versioned_name:
         zip_filename = f"Jarvis-{version}-windows-x64.zip"
     else:
         zip_filename = "Jarvis-windows-x64.zip"
 
     zip_path = base_dist / zip_filename
 
-    exclude_root_dirs = {"data", "logs"}
+    exclude_root_dirs = {"data", "logs", "custom_plugins"}
     exclude_anywhere_dirs = {"__pycache__"}
-    exclude_files = {".env", ".gitignore", ".first_run_completed"}
-    exclude_extensions = {".log", ".db", ".db-wal", ".db-shm", ".pyc"}
+    exclude_files = {".env", ".gitignore", ".first_run_completed", "portable.flag"}
+    exclude_extensions = {".log", ".db", ".db-wal", ".db-shm", ".pyc", ".lnk", ".vbs"}
 
     print(f"Creating release archive: {zip_path}...")
     file_count = 0
@@ -94,8 +94,9 @@ def create_release_zip(
 
 
 if __name__ == "__main__":
+    versioned = "--versioned" in sys.argv[1:]
     positional_args = [a for a in sys.argv[1:] if not a.startswith("--")]
     cli_version = positional_args[0] if positional_args else get_default_version()
-    created_zip = create_release_zip(cli_version)
+    created_zip = create_release_zip(cli_version, versioned_name=versioned)
     checksum_file = write_checksums([created_zip])
     print(f"Checksums written to: {checksum_file}")

@@ -1,17 +1,36 @@
 import copy
+import json
 import os
+import threading
 from pathlib import Path
 from typing import Any, cast
 
 import yaml
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
 from core.infra.logger_config import logger
 from core.infra.presets import PRESETS, detect_recommended_preset
 from core.shared.constants import DEFAULT_MODELS, DEFAULT_PROVIDER
 from core.shared.paths import get_app_root, get_user_config_path
 
-load_dotenv(get_app_root() / ".env")
+_SECRET_ENV_SUFFIXES = ("_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD")
+_YAML_WRITE_LOCK = threading.Lock()
+
+
+def _load_non_secret_dotenv(env_path: Path | None = None) -> None:
+    """Loads non-secret .env variables into os.environ, excluding API keys and tokens."""
+    target_path = env_path or (get_app_root() / ".env")
+    if not target_path.exists():
+        return
+    for key, value in dotenv_values(target_path).items():
+        if not key or value is None:
+            continue
+        if key.upper().endswith(_SECRET_ENV_SUFFIXES):
+            continue
+        os.environ.setdefault(key, value)
+
+
+_load_non_secret_dotenv()
 
 
 def expand_env_vars(data: Any) -> Any:
@@ -42,7 +61,13 @@ def load_config() -> dict[str, Any]:
     yaml_path = get_user_config_path(get_app_root())
     try:
         with open(yaml_path, encoding="utf-8") as f:
-            config_raw = yaml.safe_load(f) or {}
+            config_raw = yaml.safe_load(f)
+            if not isinstance(config_raw, dict):
+                if config_raw is not None:
+                    logger.warning(
+                        f"Invalid config.yaml root type ({type(config_raw).__name__}); using defaults."
+                    )
+                config_raw = {}
             user_config = cast(dict[str, Any], expand_env_vars(config_raw))
     except Exception as e:
         logger.error(f"Error loading config.yaml: {e}")
@@ -206,7 +231,9 @@ def reload_config() -> dict[str, Any]:
 
 def _write_yaml_lines_atomic(yaml_path: Path, lines: list[str]) -> None:
     """Atomically writes YAML lines via a sibling temp file, fsync, and os.replace."""
-    tmp_path = yaml_path.with_name(yaml_path.name + ".tmp")
+    tmp_path = yaml_path.with_name(
+        f"{yaml_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
             f.writelines(lines)
@@ -222,6 +249,44 @@ def _write_yaml_lines_atomic(yaml_path: Path, lines: list[str]) -> None:
         raise
 
 
+def _serialize_yaml_str(raw_val: str) -> str:
+    """Serializes a string scalar as a safe double-quoted YAML/JSON literal."""
+    return json.dumps(raw_val, ensure_ascii=False)
+
+
+def _extract_trailing_comment(line: str) -> str:
+    """Extracts any trailing inline YAML comment outside single/double quoted scalars."""
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    length = len(line)
+    while i < length:
+        ch = line[i]
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                if i + 1 < length and line[i + 1] == "'":
+                    i += 1
+                else:
+                    in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+                return "  " + line[i:].rstrip()
+        i += 1
+    return ""
+
+
 def update_yaml_active_provider(provider_name: str) -> None:
     """Updates the active_provider entry in config.yaml while preserving file structure."""
     update_yaml_str_setting("llm", "active_provider", provider_name)
@@ -235,31 +300,34 @@ def update_yaml_weather_city(city: str) -> None:
 def update_yaml_performance_profile(profile_name: str) -> None:
     """Updates the performance_profile entry in config.yaml while preserving comments and structure."""
     yaml_path = get_user_config_path(get_app_root())
-    if not yaml_path.exists():
-        _write_yaml_lines_atomic(
-            yaml_path, [f'performance_profile: "{profile_name}"\n']
-        )
-        return
+    serialized = _serialize_yaml_str(profile_name)
+    with _YAML_WRITE_LOCK:
+        if not yaml_path.exists():
+            _write_yaml_lines_atomic(
+                yaml_path, [f"performance_profile: {serialized}\n"]
+            )
+            return
 
-    with open(yaml_path, encoding="utf-8") as f:
-        lines = f.readlines()
+        with open(yaml_path, encoding="utf-8") as f:
+            lines = f.readlines()
 
-    updated = False
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if (
-            stripped.startswith("performance_profile:")
-            and not line.startswith(" ")
-            and not line.startswith("\t")
-        ):
-            lines[i] = f'performance_profile: "{profile_name}"\n'
-            updated = True
-            break
+        updated = False
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if (
+                stripped.startswith("performance_profile:")
+                and not line.startswith(" ")
+                and not line.startswith("\t")
+            ):
+                comment = _extract_trailing_comment(line)
+                lines[i] = f"performance_profile: {serialized}{comment}\n"
+                updated = True
+                break
 
-    if not updated:
-        lines.insert(0, f'performance_profile: "{profile_name}"\n')
+        if not updated:
+            lines.insert(0, f"performance_profile: {serialized}\n")
 
-    _write_yaml_lines_atomic(yaml_path, lines)
+        _write_yaml_lines_atomic(yaml_path, lines)
 
 
 def update_yaml_plugin_preset(
@@ -267,145 +335,115 @@ def update_yaml_plugin_preset(
 ) -> None:
     """Updates a plugin preset list (enabled_presets or disabled_presets) in config.yaml."""
     yaml_path = get_user_config_path(get_app_root())
-    if not yaml_path.exists():
-        return
-    try:
-        with open(yaml_path, encoding="utf-8") as f:
-            lines = f.readlines()
+    with _YAML_WRITE_LOCK:
+        if not yaml_path.exists():
+            return
+        try:
+            with open(yaml_path, encoding="utf-8") as f:
+                lines = f.readlines()
 
-        should_include = enabled if list_key == "enabled_presets" else (not enabled)
-        in_plugins_block = False
-        in_target_list_block = False
-        plugins_idx = -1
-        preset_line_idx = -1
-        presets_start_idx = -1
-        presets_header_indent = "  "
-        presets_header_is_null = False
-        last_item_idx = -1
-        item_count = 0
-        indent_str = "    - "
+            should_include = enabled if list_key == "enabled_presets" else (not enabled)
+            in_plugins_block = False
+            in_target_list_block = False
+            plugins_idx = -1
+            preset_line_idx = -1
+            presets_start_idx = -1
+            presets_header_indent = "  "
+            presets_header_is_null = False
+            last_item_idx = -1
+            item_count = 0
+            indent_str = "    - "
 
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            if stripped.startswith("plugins:") and not line.startswith((" ", "\t")):
-                in_plugins_block = True
-                plugins_idx = i
-                continue
-            elif in_plugins_block and (
-                stripped
-                and not line.startswith(" ")
-                and not line.startswith("\t")
-                and not stripped.startswith("#")
-            ):
-                in_plugins_block = False
-                in_target_list_block = False
-
-            if in_plugins_block:
-                if stripped.startswith(f"{list_key}:"):
-                    in_target_list_block = True
-                    presets_start_idx = i
-                    presets_header_indent = line[: len(line) - len(line.lstrip())]
-                    rest = stripped[len(f"{list_key}:") :].strip()
-                    if rest.startswith("[") and rest.endswith("]"):
-                        items = [
-                            x.strip().strip("'\"")
-                            for x in rest[1:-1].split(",")
-                            if x.strip()
-                        ]
-                        if should_include and preset_id not in items:
-                            items.append(preset_id)
-                        elif not should_include and preset_id in items:
-                            items.remove(preset_id)
-                        lines[i] = (
-                            f"{presets_header_indent}{list_key}: [{', '.join(repr(x) for x in items)}]\n"
-                        )
-                        _write_yaml_lines_atomic(yaml_path, lines)
-                        return
-                    if rest.lower() in ("null", "~"):
-                        presets_header_is_null = True
+            for i, line in enumerate(lines):
+                stripped = line.strip()
+                if stripped.startswith("plugins:") and not line.startswith((" ", "\t")):
+                    in_plugins_block = True
+                    plugins_idx = i
                     continue
-                elif in_target_list_block:
-                    if stripped.startswith("-"):
-                        item_count += 1
-                        last_item_idx = i
-                        indent_str = line[: line.index("-") + 2]
-                        val = stripped.lstrip("-").strip().strip('"').strip("'")
-                        if val == preset_id:
-                            preset_line_idx = i
-                    elif stripped and not stripped.startswith("#"):
-                        in_target_list_block = False
+                elif in_plugins_block and (
+                    stripped
+                    and not line.startswith(" ")
+                    and not line.startswith("\t")
+                    and not stripped.startswith("#")
+                ):
+                    in_plugins_block = False
+                    in_target_list_block = False
 
-        if not should_include and preset_line_idx != -1:
-            lines.pop(preset_line_idx)
-            if item_count == 1 and presets_start_idx != -1:
-                lines[presets_start_idx] = f"{presets_header_indent}{list_key}: []\n"
-        elif should_include and preset_line_idx == -1:
-            if not indent_str.endswith(" "):
-                indent_str += " "
-            new_line = f'{indent_str}"{preset_id}"\n'
-            if last_item_idx != -1:
-                if not lines[last_item_idx].endswith("\n"):
-                    lines[last_item_idx] += "\n"
-                lines.insert(last_item_idx + 1, new_line)
-            elif presets_start_idx != -1:
-                if presets_header_is_null:
-                    lines[presets_start_idx] = f"{presets_header_indent}{list_key}:\n"
-                elif not lines[presets_start_idx].endswith("\n"):
-                    lines[presets_start_idx] += "\n"
-                lines.insert(presets_start_idx + 1, new_line)
-            elif plugins_idx != -1:
-                if not lines[plugins_idx].endswith("\n"):
-                    lines[plugins_idx] += "\n"
-                lines.insert(plugins_idx + 1, f"  {list_key}:\n{new_line}")
-            else:
-                lines.append(f"\nplugins:\n  {list_key}:\n")
-                lines.append(new_line)
+                if in_plugins_block:
+                    if stripped.startswith(f"{list_key}:"):
+                        in_target_list_block = True
+                        presets_start_idx = i
+                        presets_header_indent = line[: len(line) - len(line.lstrip())]
+                        rest = stripped[len(f"{list_key}:") :].strip()
+                        if rest.startswith("[") and rest.endswith("]"):
+                            items = [
+                                x.strip().strip("'\"")
+                                for x in rest[1:-1].split(",")
+                                if x.strip()
+                            ]
+                            if should_include and preset_id not in items:
+                                items.append(preset_id)
+                            elif not should_include and preset_id in items:
+                                items.remove(preset_id)
+                            lines[i] = (
+                                f"{presets_header_indent}{list_key}: [{', '.join(_serialize_yaml_str(x) for x in items)}]\n"
+                            )
+                            _write_yaml_lines_atomic(yaml_path, lines)
+                            return
+                        if rest.lower() in ("null", "~"):
+                            presets_header_is_null = True
+                        continue
+                    elif in_target_list_block:
+                        if stripped.startswith("-"):
+                            item_count += 1
+                            last_item_idx = i
+                            indent_str = line[: line.index("-") + 2]
+                            val = stripped.lstrip("-").strip().strip('"').strip("'")
+                            if val == preset_id:
+                                preset_line_idx = i
+                        elif stripped and not stripped.startswith("#"):
+                            in_target_list_block = False
 
-        _write_yaml_lines_atomic(yaml_path, lines)
-    except Exception as e:
-        logger.error(
-            f"Failed to update plugin preset '{preset_id}' in config.yaml: {e}"
-        )
+            if not should_include and preset_line_idx != -1:
+                lines.pop(preset_line_idx)
+                if item_count == 1 and presets_start_idx != -1:
+                    lines[presets_start_idx] = (
+                        f"{presets_header_indent}{list_key}: []\n"
+                    )
+            elif should_include and preset_line_idx == -1:
+                if not indent_str.endswith(" "):
+                    indent_str += " "
+                new_line = f"{indent_str}{_serialize_yaml_str(preset_id)}\n"
+                if last_item_idx != -1:
+                    if not lines[last_item_idx].endswith("\n"):
+                        lines[last_item_idx] += "\n"
+                    lines.insert(last_item_idx + 1, new_line)
+                elif presets_start_idx != -1:
+                    if presets_header_is_null:
+                        lines[presets_start_idx] = (
+                            f"{presets_header_indent}{list_key}:\n"
+                        )
+                    elif not lines[presets_start_idx].endswith("\n"):
+                        lines[presets_start_idx] += "\n"
+                    lines.insert(presets_start_idx + 1, new_line)
+                elif plugins_idx != -1:
+                    if not lines[plugins_idx].endswith("\n"):
+                        lines[plugins_idx] += "\n"
+                    lines.insert(plugins_idx + 1, f"  {list_key}:\n{new_line}")
+                else:
+                    lines.append(f"\nplugins:\n  {list_key}:\n")
+                    lines.append(new_line)
+
+            _write_yaml_lines_atomic(yaml_path, lines)
+        except Exception as e:
+            logger.error(
+                f"Failed to update plugin preset '{preset_id}' in config.yaml: {e}"
+            )
 
 
 def update_yaml_ui_position(key_name: str, position: str) -> None:
     """Updates confirmation_position or voice_hud_position under ui in config.yaml."""
-    yaml_path = get_user_config_path(get_app_root())
-    if not yaml_path.exists():
-        return
-    with open(yaml_path, encoding="utf-8") as f:
-        lines = f.readlines()
-
-    in_ui_block = False
-    updated = False
-    ui_line_idx = -1
-
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        indent_len = len(line) - len(line.lstrip())
-        if stripped.startswith("ui:") and indent_len == 0:
-            in_ui_block = True
-            ui_line_idx = i
-        elif in_ui_block and stripped.startswith(f"{key_name}:"):
-            indent = line[:indent_len]
-            lines[i] = f'{indent}{key_name}: "{position}"\n'
-            updated = True
-            break
-        elif (
-            in_ui_block
-            and indent_len == 0
-            and stripped
-            and not stripped.startswith("#")
-        ):
-            in_ui_block = False
-
-    if not updated:
-        if ui_line_idx != -1:
-            lines.insert(ui_line_idx + 1, f'  {key_name}: "{position}"\n')
-        else:
-            lines.append(f'\nui:\n  {key_name}: "{position}"\n')
-
-    _write_yaml_lines_atomic(yaml_path, lines)
+    update_yaml_str_setting("ui", key_name, position)
 
 
 def update_yaml_voice_mode(mode: str) -> None:
@@ -413,72 +451,121 @@ def update_yaml_voice_mode(mode: str) -> None:
     update_yaml_str_setting("voice_activation", "mode", mode)
 
 
-def update_yaml_bool_setting(
-    section: str, key: str, value: bool, subsection: str | None = None
+def _update_yaml_scalar_setting(
+    section: str,
+    key: str,
+    serialized_val: str,
+    raw_val: Any,
+    subsection: str | None = None,
 ) -> None:
-    """Updates a boolean key inside a section (and optional subsection) in config.yaml."""
+    """Updates or inserts a scalar key in config.yaml preserving comments and updating memory."""
     yaml_path = get_user_config_path(get_app_root())
-    if not yaml_path.exists():
-        return
-    with open(yaml_path, encoding="utf-8") as f:
-        lines = f.readlines()
+    with _YAML_WRITE_LOCK:
+        if not yaml_path.exists():
+            return
+        with open(yaml_path, encoding="utf-8") as f:
+            lines = f.readlines()
 
-    bool_val = bool(value)
-    bool_str = "true" if bool_val else "false"
-    in_section = False
-    in_subsection = subsection is None
-    sub_indent = None
-    updated = False
+        in_section = False
+        in_subsection = subsection is None
+        child_indent: int | None = None
+        sub_indent: int | None = None
+        sub_child_indent: int | None = None
+        updated = False
 
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        indent_len = len(line) - len(line.lstrip())
-
-        if stripped.startswith(f"{section}:") and indent_len == 0:
-            in_section = True
-            in_subsection = subsection is None
-            sub_indent = None
-        elif (
-            in_section and indent_len == 0 and stripped and not stripped.startswith("#")
-        ):
-            in_section = False
-            in_subsection = False
-        elif in_section:
-            if subsection:
-                if stripped.startswith(f"{subsection}:") and indent_len > 0:
-                    in_subsection = True
-                    sub_indent = indent_len
-                elif (
-                    in_subsection
-                    and sub_indent is not None
-                    and indent_len <= sub_indent
-                    and stripped
-                    and not stripped.startswith("#")
-                ):
-                    in_subsection = False
-
-            if in_subsection and stripped.startswith(f"{key}:"):
-                indent = line[:indent_len]
-                comment = ""
-                if "#" in line:
-                    hash_pos = line.index("#")
-                    comment = "  " + line[hash_pos:].rstrip()
-                lines[i] = f"{indent}{key}: {bool_str}{comment}\n"
-                updated = True
-                break
-
-    if not updated:
-        sec_idx = None
-        subsec_idx = None
         for i, line in enumerate(lines):
             stripped = line.strip()
             indent_len = len(line) - len(line.lstrip())
-            if stripped.startswith(f"{section}:") and indent_len == 0:
-                sec_idx = i
-                break
 
-        if sec_idx is not None:
+            if stripped.startswith(f"{section}:") and indent_len == 0:
+                in_section = True
+                in_subsection = subsection is None
+                child_indent = None
+                sub_indent = None
+                sub_child_indent = None
+                continue
+
+            if (
+                in_section
+                and indent_len == 0
+                and stripped
+                and not stripped.startswith("#")
+            ):
+                in_section = False
+                in_subsection = False
+                child_indent = None
+                sub_indent = None
+                sub_child_indent = None
+                continue
+
+            if not in_section or not stripped or stripped.startswith("#"):
+                continue
+
+            if child_indent is None and indent_len > 0:
+                child_indent = indent_len
+
             if subsection:
+                if (
+                    not in_subsection
+                    and child_indent is not None
+                    and indent_len == child_indent
+                    and stripped.startswith(f"{subsection}:")
+                ):
+                    in_subsection = True
+                    sub_indent = indent_len
+                    sub_child_indent = None
+                    continue
+                if (
+                    in_subsection
+                    and sub_indent is not None
+                    and indent_len <= sub_indent
+                ):
+                    in_subsection = False
+                    sub_indent = None
+                    sub_child_indent = None
+
+                if in_subsection:
+                    if (
+                        sub_child_indent is None
+                        and sub_indent is not None
+                        and indent_len > sub_indent
+                    ):
+                        sub_child_indent = indent_len
+                    if (
+                        sub_child_indent is not None
+                        and indent_len == sub_child_indent
+                        and stripped.startswith(f"{key}:")
+                    ):
+                        indent = line[:indent_len]
+                        comment = _extract_trailing_comment(line)
+                        lines[i] = f"{indent}{key}: {serialized_val}{comment}\n"
+                        updated = True
+                        break
+            else:
+                if (
+                    child_indent is not None
+                    and indent_len == child_indent
+                    and stripped.startswith(f"{key}:")
+                ):
+                    indent = line[:indent_len]
+                    comment = _extract_trailing_comment(line)
+                    lines[i] = f"{indent}{key}: {serialized_val}{comment}\n"
+                    updated = True
+                    break
+
+        if not updated:
+            sec_idx = None
+            subsec_idx = None
+            found_child_indent: int | None = None
+            found_sub_child_indent: int | None = None
+            for i, line in enumerate(lines):
+                stripped = line.strip()
+                indent_len = len(line) - len(line.lstrip())
+                if stripped.startswith(f"{section}:") and indent_len == 0:
+                    sec_idx = i
+                    break
+
+            if sec_idx is not None:
                 for j in range(sec_idx + 1, len(lines)):
                     curr_line = lines[j]
                     stripped_line = curr_line.strip()
@@ -489,141 +576,111 @@ def update_yaml_bool_setting(
                         and not stripped_line.startswith("#")
                     ):
                         break
-                    if stripped_line.startswith(f"{subsection}:") and line_ind > 0:
+                    if not stripped_line or stripped_line.startswith("#"):
+                        continue
+                    if found_child_indent is None and line_ind > 0:
+                        found_child_indent = line_ind
+                    if (
+                        subsection
+                        and found_child_indent is not None
+                        and line_ind == found_child_indent
+                        and stripped_line.startswith(f"{subsection}:")
+                    ):
                         subsec_idx = j
+                        for k in range(j + 1, len(lines)):
+                            sub_line = lines[k]
+                            sub_stripped = sub_line.strip()
+                            sub_ind = len(sub_line) - len(sub_line.lstrip())
+                            if (
+                                sub_ind <= line_ind
+                                and sub_stripped
+                                and not sub_stripped.startswith("#")
+                            ):
+                                break
+                            if sub_stripped and not sub_stripped.startswith("#"):
+                                found_sub_child_indent = sub_ind
+                                break
                         break
-                if subsec_idx is not None:
-                    lines.insert(subsec_idx + 1, f"    {key}: {bool_str}\n")
-                else:
-                    lines.insert(
-                        sec_idx + 1, f"  {subsection}:\n    {key}: {bool_str}\n"
-                    )
-            else:
-                lines.insert(sec_idx + 1, f"  {key}: {bool_str}\n")
-        else:
-            lines.append(f"\n{section}:\n")
-            if subsection:
-                lines.append(f"  {subsection}:\n    {key}: {bool_str}\n")
-            else:
-                lines.append(f"  {key}: {bool_str}\n")
 
-    _write_yaml_lines_atomic(yaml_path, lines)
+                child_pad = " " * (found_child_indent or 2)
+                if subsection:
+                    if subsec_idx is not None:
+                        sub_pad = " " * (
+                            found_sub_child_indent or ((found_child_indent or 2) + 2)
+                        )
+                        if (
+                            lines[subsec_idx]
+                            .strip()
+                            .endswith(("{ }", "{}", "null", "~"))
+                        ):
+                            lines[subsec_idx] = f"{child_pad}{subsection}:\n"
+                        elif not lines[subsec_idx].endswith("\n"):
+                            lines[subsec_idx] += "\n"
+                        lines.insert(
+                            subsec_idx + 1, f"{sub_pad}{key}: {serialized_val}\n"
+                        )
+                    else:
+                        sub_pad = child_pad + "  "
+                        if not lines[sec_idx].endswith("\n"):
+                            lines[sec_idx] += "\n"
+                        lines.insert(
+                            sec_idx + 1,
+                            f"{child_pad}{subsection}:\n{sub_pad}{key}: {serialized_val}\n",
+                        )
+                else:
+                    if not lines[sec_idx].endswith("\n"):
+                        lines[sec_idx] += "\n"
+                    lines.insert(sec_idx + 1, f"{child_pad}{key}: {serialized_val}\n")
+            else:
+                if lines and not lines[-1].endswith("\n"):
+                    lines[-1] += "\n"
+                lines.append(f"\n{section}:\n")
+                if subsection:
+                    lines.append(f"  {subsection}:\n    {key}: {serialized_val}\n")
+                else:
+                    lines.append(f"  {key}: {serialized_val}\n")
+
+        _write_yaml_lines_atomic(yaml_path, lines)
 
     try:
         target = config.setdefault(section, {})
         if subsection:
             target = target.setdefault(subsection, {})
-        target[key] = bool_val
+        target[key] = raw_val
     except Exception as e:
         logger.warning(f"Failed to update in-memory config for {section}.{key}: {e}")
+
+
+def update_yaml_bool_setting(
+    section: str, key: str, value: bool, subsection: str | None = None
+) -> None:
+    """Updates a boolean key inside a section (and optional subsection) in config.yaml."""
+    bool_val = bool(value)
+    bool_str = "true" if bool_val else "false"
+    _update_yaml_scalar_setting(
+        section=section,
+        key=key,
+        serialized_val=bool_str,
+        raw_val=bool_val,
+        subsection=subsection,
+    )
 
 
 def update_yaml_str_setting(
     section: str, key: str, value: str, subsection: str | None = None
 ) -> None:
     """Updates a string key inside a section (and optional subsection) in config.yaml preserving comments."""
-    clean_val = value.strip().strip("\"'").replace('"', '\\"')
-    yaml_path = get_user_config_path(get_app_root())
-    if not yaml_path.exists():
-        return
-    with open(yaml_path, encoding="utf-8") as f:
-        lines = f.readlines()
-
-    in_section = False
-    in_subsection = subsection is None
-    sub_indent = None
-    updated = False
-
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        indent_len = len(line) - len(line.lstrip())
-
-        if stripped.startswith(f"{section}:") and indent_len == 0:
-            in_section = True
-            in_subsection = subsection is None
-            sub_indent = None
-        elif (
-            in_section and indent_len == 0 and stripped and not stripped.startswith("#")
-        ):
-            in_section = False
-            in_subsection = False
-        elif in_section:
-            if subsection:
-                if stripped.startswith(f"{subsection}:") and indent_len > 0:
-                    in_subsection = True
-                    sub_indent = indent_len
-                elif (
-                    in_subsection
-                    and sub_indent is not None
-                    and indent_len <= sub_indent
-                    and stripped
-                    and not stripped.startswith("#")
-                ):
-                    in_subsection = False
-
-            if in_subsection and stripped.startswith(f"{key}:"):
-                indent = line[:indent_len]
-                comment = ""
-                if "#" in line:
-                    hash_pos = line.index("#")
-                    comment = "  " + line[hash_pos:].rstrip()
-                lines[i] = f'{indent}{key}: "{clean_val}"{comment}\n'
-                updated = True
-                break
-
-    if updated:
-        _write_yaml_lines_atomic(yaml_path, lines)
-    else:
-        # Fallback insertion: find section or append
-        sec_idx = None
-        subsec_idx = None
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            indent_len = len(line) - len(line.lstrip())
-            if stripped.startswith(f"{section}:") and indent_len == 0:
-                sec_idx = i
-                break
-
-        if sec_idx is not None:
-            if subsection:
-                for j in range(sec_idx + 1, len(lines)):
-                    curr_line = lines[j]
-                    stripped_line = curr_line.strip()
-                    line_ind = len(curr_line) - len(curr_line.lstrip())
-                    if (
-                        line_ind == 0
-                        and stripped_line
-                        and not stripped_line.startswith("#")
-                    ):
-                        break
-                    if stripped_line.startswith(f"{subsection}:") and line_ind > 0:
-                        subsec_idx = j
-                        break
-                if subsec_idx is not None:
-                    lines.insert(subsec_idx + 1, f'    {key}: "{clean_val}"\n')
-                else:
-                    lines.insert(
-                        sec_idx + 1, f'  {subsection}:\n    {key}: "{clean_val}"\n'
-                    )
-            else:
-                lines.insert(sec_idx + 1, f'  {key}: "{clean_val}"\n')
-        else:
-            lines.append(f"\n{section}:\n")
-            if subsection:
-                lines.append(f'  {subsection}:\n    {key}: "{clean_val}"\n')
-            else:
-                lines.append(f'  {key}: "{clean_val}"\n')
-
-        _write_yaml_lines_atomic(yaml_path, lines)
-
-    # Update in-memory config dict
-    try:
-        target = config.setdefault(section, {})
-        if subsection:
-            target = target.setdefault(subsection, {})
-        target[key] = clean_val
-    except Exception as e:
-        logger.warning(f"Failed to update in-memory config for {section}.{key}: {e}")
+    raw_val = value.strip()
+    if len(raw_val) >= 2 and raw_val[0] == raw_val[-1] and raw_val[0] in ('"', "'"):
+        raw_val = raw_val[1:-1]
+    serialized_val = _serialize_yaml_str(raw_val)
+    _update_yaml_scalar_setting(
+        section=section,
+        key=key,
+        serialized_val=serialized_val,
+        raw_val=raw_val,
+        subsection=subsection,
+    )
 
 
 def update_yaml_notes_dir(markdown_dir: str) -> None:
@@ -646,164 +703,24 @@ def update_yaml_float_setting(
     """Updates a float key inside a section (and optional subsection) in config.yaml preserving comments."""
     float_val = float(value)
     formatted_val = f"{float_val:.{precision}f}"
-    yaml_path = get_user_config_path(get_app_root())
-    if not yaml_path.exists():
-        return
-    with open(yaml_path, encoding="utf-8") as f:
-        lines = f.readlines()
-
-    in_section = False
-    in_subsection = subsection is None
-    sub_indent = None
-    updated = False
-
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        indent_len = len(line) - len(line.lstrip())
-
-        if stripped.startswith(f"{section}:") and indent_len == 0:
-            in_section = True
-            in_subsection = subsection is None
-            sub_indent = None
-        elif (
-            in_section and indent_len == 0 and stripped and not stripped.startswith("#")
-        ):
-            in_section = False
-            in_subsection = False
-        elif in_section:
-            if subsection:
-                if stripped.startswith(f"{subsection}:") and indent_len > 0:
-                    in_subsection = True
-                    sub_indent = indent_len
-                elif (
-                    in_subsection
-                    and sub_indent is not None
-                    and indent_len <= sub_indent
-                    and stripped
-                    and not stripped.startswith("#")
-                ):
-                    in_subsection = False
-
-            if in_subsection and stripped.startswith(f"{key}:"):
-                indent = line[:indent_len]
-                comment = ""
-                if "#" in line:
-                    hash_pos = line.index("#")
-                    comment = "  " + line[hash_pos:].rstrip()
-                lines[i] = f"{indent}{key}: {formatted_val}{comment}\n"
-                updated = True
-                break
-
-    if updated:
-        _write_yaml_lines_atomic(yaml_path, lines)
-    else:
-        # Fallback insertion
-        sec_idx = None
-        subsec_idx = None
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            indent_len = len(line) - len(line.lstrip())
-            if stripped.startswith(f"{section}:") and indent_len == 0:
-                sec_idx = i
-                break
-
-        if sec_idx is not None:
-            if subsection:
-                for j in range(sec_idx + 1, len(lines)):
-                    curr_line = lines[j]
-                    stripped_line = curr_line.strip()
-                    line_ind = len(curr_line) - len(curr_line.lstrip())
-                    if (
-                        line_ind == 0
-                        and stripped_line
-                        and not stripped_line.startswith("#")
-                    ):
-                        break
-                    if stripped_line.startswith(f"{subsection}:") and line_ind > 0:
-                        subsec_idx = j
-                        break
-                if subsec_idx is not None:
-                    lines.insert(subsec_idx + 1, f"    {key}: {formatted_val}\n")
-                else:
-                    lines.insert(
-                        sec_idx + 1, f"  {subsection}:\n    {key}: {formatted_val}\n"
-                    )
-            else:
-                lines.insert(sec_idx + 1, f"  {key}: {formatted_val}\n")
-        else:
-            lines.append(f"\n{section}:\n")
-            if subsection:
-                lines.append(f"  {subsection}:\n    {key}: {formatted_val}\n")
-            else:
-                lines.append(f"  {key}: {formatted_val}\n")
-
-        _write_yaml_lines_atomic(yaml_path, lines)
-
-    # Update in-memory config dict
-    try:
-        target = config.setdefault(section, {})
-        if subsection:
-            target = target.setdefault(subsection, {})
-        target[key] = float_val
-    except Exception as e:
-        logger.warning(f"Failed to update in-memory config for {section}.{key}: {e}")
+    _update_yaml_scalar_setting(
+        section=section,
+        key=key,
+        serialized_val=formatted_val,
+        raw_val=float_val,
+        subsection=subsection,
+    )
 
 
 def update_yaml_device_index(device_index: int | None) -> None:
     """Updates the device_index setting under voice_activation in config.yaml."""
     val_str = "null" if device_index is None else str(int(device_index))
-    yaml_path = get_user_config_path(get_app_root())
-    if not yaml_path.exists():
-        return
-    with open(yaml_path, encoding="utf-8") as f:
-        lines = f.readlines()
-
-    in_section = False
-    updated = False
-
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        indent_len = len(line) - len(line.lstrip())
-
-        if stripped.startswith("voice_activation:") and indent_len == 0:
-            in_section = True
-        elif (
-            in_section and indent_len == 0 and stripped and not stripped.startswith("#")
-        ):
-            in_section = False
-        elif in_section:
-            if stripped.startswith("device_index:"):
-                indent = line[:indent_len]
-                comment = ""
-                if "#" in line:
-                    hash_pos = line.index("#")
-                    comment = "  " + line[hash_pos:].rstrip()
-                lines[i] = f"{indent}device_index: {val_str}{comment}\n"
-                updated = True
-                break
-
-    if updated:
-        _write_yaml_lines_atomic(yaml_path, lines)
-    else:
-        # Fallback insertion under voice_activation
-        inserted = False
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            indent_len = len(line) - len(line.lstrip())
-            if stripped.startswith("voice_activation:") and indent_len == 0:
-                lines.insert(i + 1, f"  device_index: {val_str}\n")
-                inserted = True
-                break
-        if not inserted:
-            lines.append(f"\nvoice_activation:\n  device_index: {val_str}\n")
-        _write_yaml_lines_atomic(yaml_path, lines)
-
-    try:
-        config.setdefault("voice_activation", {})["device_index"] = device_index
-    except Exception as e:
-        logger.warning(
-            f"Failed to update in-memory config for voice_activation.device_index: {e}"
-        )
+    _update_yaml_scalar_setting(
+        section="voice_activation",
+        key="device_index",
+        serialized_val=val_str,
+        raw_val=device_index,
+    )
 
 
 def update_yaml_int_setting(

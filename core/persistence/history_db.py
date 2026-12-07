@@ -142,6 +142,7 @@ class HistoryManager(SQLiteBase):
                     SELECT action_json FROM command_history
                     WHERE execution_status = 'success'
                     AND intent NOT IN ('replay', 'create_macro', 'explain_last_action')
+                    AND action_json IS NOT NULL
                     ORDER BY timestamp DESC, id DESC
                     LIMIT 1
                 """
@@ -205,14 +206,17 @@ class HistoryManager(SQLiteBase):
         while True:
             metric = self.metrics_queue.get()
             if metric is None:  # Shutdown signal
+                self.metrics_queue.task_done()
                 break
 
             batch = [metric]
+            should_stop = False
             while len(batch) < 50:
                 try:
                     item = self.metrics_queue.get_nowait()
                     if item is None:
-                        self.metrics_queue.put(None)
+                        self.metrics_queue.task_done()
+                        should_stop = True
                         break
                     batch.append(item)
                 except queue.Empty:
@@ -233,6 +237,9 @@ class HistoryManager(SQLiteBase):
             finally:
                 for _ in batch:
                     self.metrics_queue.task_done()
+
+            if should_stop:
+                break
 
     def log_metric(
         self, metric_name: str, metric_value: float, tags: str | None = None

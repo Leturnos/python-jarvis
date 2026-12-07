@@ -15,7 +15,7 @@ shared_actions:
     - type: "wait"
       duration: 1.0
     - type: "type_and_enter"
-      text: "cd ${PROJECT_PATH}"
+      text: 'cd "${PROJECT_PATH}"'
     - type: "wait"
       duration: 0.5
 

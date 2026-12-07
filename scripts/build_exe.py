@@ -19,14 +19,14 @@ ICON_FILE = RESOURCES_DIR / "icon.ico"
 DIST_DIR = ROOT_DIR / "dist" / "Jarvis"
 EXE_FILE = DIST_DIR / "Jarvis.exe"
 
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
 try:
     from scripts.create_release_zip import create_release_zip, write_checksums
 except ImportError:
-    try:
-        from create_release_zip import create_release_zip, write_checksums
-    except ImportError:
-        create_release_zip = None  # type: ignore[assignment]
-        write_checksums = None  # type: ignore[assignment]
+    create_release_zip = None  # type: ignore[assignment]
+    write_checksums = None  # type: ignore[assignment]
 
 
 def generate_icon_if_needed(icon_path: Path | None = None) -> Path:
@@ -55,9 +55,18 @@ def generate_icon_if_needed(icon_path: Path | None = None) -> Path:
         logger.warning(
             f"Failed to generate icon using PIL ({exc}), creating minimal ICO fallback"
         )
-        target.write_bytes(
-            b"\x00\x00\x01\x00\x01\x00\x01\x01\x00\x00\x01\x00 \x00(\x00\x00\x00\x16\x00\x00\x00"
+        # Valid 70-byte 1x1 32-bit BGRA ICO (ICONDIR + ICONDIRENTRY + BITMAPINFOHEADER + pixel + AND mask)
+        fallback_ico = (
+            b"\x00\x00\x01\x00\x01\x00"
+            b"\x01\x01\x00\x00\x01\x00\x20\x00"
+            b"\x30\x00\x00\x00\x16\x00\x00\x00"
+            b"\x28\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00"
+            b"\x01\x00\x20\x00\x00\x00\x00\x00\x08\x00\x00\x00"
+            b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            b"\xff\xa8\x00\xff"
+            b"\x00\x00\x00\x00"
         )
+        target.write_bytes(fallback_ico)
 
     logger.info(f"Icon successfully generated at {target}")
     return target
@@ -235,16 +244,19 @@ def copy_user_facing_assets(dist_dir: Path | None = None) -> None:
     plugins_target = target / "plugins"
     plugins_target.mkdir(parents=True, exist_ok=True)
     if plugins_src.exists():
-        for f in plugins_src.glob("*.*"):
-            shutil.copy2(f, plugins_target / f.name)
+        for f in plugins_src.glob("*.yaml"):
+            if f.is_file():
+                shutil.copy2(f, plugins_target / f.name)
 
     # 4. resources/
     resources_src = ROOT_DIR / "resources"
     resources_target = target / "resources"
     resources_target.mkdir(parents=True, exist_ok=True)
+    allowed_resource_suffixes = {".ico", ".png", ".qss"}
     if resources_src.exists():
-        for f in resources_src.glob("*.*"):
-            shutil.copy2(f, resources_target / f.name)
+        for f in resources_src.iterdir():
+            if f.is_file() and f.suffix.lower() in allowed_resource_suffixes:
+                shutil.copy2(f, resources_target / f.name)
 
     # 5. data/media/
     media_src = ROOT_DIR / "data" / "media"

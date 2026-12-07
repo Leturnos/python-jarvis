@@ -3,6 +3,7 @@ import hmac
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,8 +17,12 @@ from urllib.error import URLError
 
 from core.infra.config import config
 from core.infra.logger_config import logger
+from core.infra.network import build_validated_https_opener, parse_content_length
 from core.shared.errors import SecurityError
 from core.shared.paths import get_app_root, get_app_version
+
+MAX_METADATA_BYTES: int = 2 * 1024 * 1024  # 2 MB cap on GitHub release metadata JSON
+MAX_CHECKSUM_BYTES: int = 256 * 1024  # 256 KB cap on SHA256SUMS.txt
 
 ALLOWED_UPDATE_HOSTS: frozenset[str] = frozenset(
     {
@@ -29,13 +34,37 @@ ALLOWED_UPDATE_HOSTS: frozenset[str] = frozenset(
 )
 
 
+def _safe_non_negative_int(value: object, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = int(str(value).strip())
+        return parsed if parsed >= 0 else default
+    except (ValueError, TypeError):
+        return default
+
+
 def is_allowed_update_url(url: str) -> bool:
     """Validates that an update URL uses HTTPS and points to an allowed GitHub host."""
     if not url or not isinstance(url, str):
         return False
     parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme.lower() != "https":
+        return False
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    ):
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and port != 443:
+        return False
     host = (parsed.hostname or "").lower()
-    return parsed.scheme.lower() == "https" and host in ALLOWED_UPDATE_HOSTS
+    return host in ALLOWED_UPDATE_HOSTS
 
 
 def normalize_repo(repo: str) -> str:
@@ -106,15 +135,24 @@ class UpdateManager:
                 "Accept": "application/vnd.github.v3+json",
             },
         )
+        opener = build_validated_https_opener(is_allowed_update_url)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                payload = json.loads(response.read().decode("utf-8"))
+            with opener.open(req, timeout=timeout) as response:
+                raw_bytes = response.read(MAX_METADATA_BYTES + 1)
+            if len(raw_bytes) > MAX_METADATA_BYTES:
+                raise SecurityError(
+                    "Metadados de atualização excederam o limite de segurança (2 MB)."
+                )
+            payload = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(payload, dict):
+                return None
 
-            tag_name: str = payload.get("tag_name", "")
-            title: str = payload.get("name") or tag_name
-            body: str = payload.get("body", "")
-            html_url: str = payload.get("html_url", "")
-            assets: list[dict[str, object]] = payload.get("assets", [])
+            tag_name = str(payload.get("tag_name") or "")
+            title = str(payload.get("name") or tag_name)
+            body = str(payload.get("body") or "")
+            html_url = str(payload.get("html_url") or "")
+            raw_assets = payload.get("assets")
+            assets = raw_assets if isinstance(raw_assets, list) else []
 
             # Locate Windows zip asset (preferring names containing 'windows') and SHA256SUMS.txt
             download_url = ""
@@ -124,15 +162,22 @@ class UpdateManager:
 
             zip_candidates: list[tuple[bool, str, str, int]] = []
             for asset in assets:
-                name = str(asset.get("name", ""))
-                url = str(asset.get("browser_download_url", ""))
+                if not isinstance(asset, dict):
+                    continue
+                name = str(asset.get("name") or "")
+                url = str(asset.get("browser_download_url") or "")
                 if name == "SHA256SUMS.txt":
                     checksum_url = url
                     continue
                 if name.lower().endswith(".zip"):
                     is_windows = "windows" in name.lower()
                     zip_candidates.append(
-                        (is_windows, name, url, int(str(asset.get("size", 0))))
+                        (
+                            is_windows,
+                            name,
+                            url,
+                            _safe_non_negative_int(asset.get("size")),
+                        )
                     )
 
             if zip_candidates:
@@ -174,13 +219,19 @@ class UpdateManager:
             checksum_url,
             headers={"User-Agent": f"Jarvis-App-Updater/{self.current_version}"},
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        opener = build_validated_https_opener(is_allowed_update_url)
+        with opener.open(req, timeout=timeout) as resp:
             final_url = resp.geturl()
-            if not is_allowed_update_url(final_url):
+            if final_url and not is_allowed_update_url(final_url):
                 raise SecurityError(
                     "Redirecionamento não confiável ao baixar checksum. Download descartado."
                 )
-            content = resp.read().decode("utf-8", errors="replace")
+            raw_bytes = resp.read(MAX_CHECKSUM_BYTES + 1)
+            if len(raw_bytes) > MAX_CHECKSUM_BYTES:
+                raise SecurityError(
+                    "Arquivo de checksum excedeu o limite de segurança (256 KB)."
+                )
+            content = raw_bytes.decode("utf-8", errors="replace")
 
         target_name = Path(asset_name).name
         for line in content.splitlines():
@@ -213,16 +264,17 @@ class UpdateManager:
             url,
             headers={"User-Agent": f"Jarvis-App-Updater/{self.current_version}"},
         )
+        opener = build_validated_https_opener(is_allowed_update_url)
 
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 final_url = resp.geturl()
-                if not is_allowed_update_url(final_url):
+                if final_url and not is_allowed_update_url(final_url):
                     raise SecurityError(
                         "Redirecionamento para host não confiável detectado. Download descartado."
                     )
                 with open(temp_target, "wb") as out_file:
-                    total_size = int(resp.headers.get("Content-Length", 0))
+                    total_size = parse_content_length(resp.headers)
                     downloaded = 0
                     while True:
                         chunk = resp.read(chunk_size)
@@ -282,7 +334,6 @@ class UpdateManager:
     def extract_archive(self, zip_path: Path, extract_dir: Path | None = None) -> Path:
         """Extracts ZIP release package safely and returns the directory containing updated files."""
         target_dir = extract_dir or (self.temp_dir / "extracted")
-        target_dir.mkdir(parents=True, exist_ok=True)
 
         with zipfile.ZipFile(zip_path, "r") as zf:
             resolved_target = target_dir.resolve()
@@ -290,6 +341,9 @@ class UpdateManager:
                 member_path = (target_dir / member.filename).resolve()
                 if not member_path.is_relative_to(resolved_target):
                     raise SecurityError(f"Zip traversal detected: {member.filename}")
+            if target_dir.exists():
+                shutil.rmtree(target_dir)
+            target_dir.mkdir(parents=True, exist_ok=True)
             zf.extractall(target_dir)
 
         # If zip packaged an inner 'Jarvis' root folder, point directly inside it
@@ -306,48 +360,68 @@ class UpdateManager:
         dest_dir: Path,
         exe_path: Path,
     ) -> Path:
-        """Generates an external batch script to wait for Jarvis exit, sync files, and restart."""
-        script_path = self.temp_dir / "updater.bat"
-        log_path = self.temp_dir / "updater.log"
+        """Generates an external batch script to wait for Jarvis exit, sync files, and restart.
 
-        clean_source = str(source_dir).rstrip("\\/")
-        clean_dest = str(dest_dir).rstrip("\\/")
-        clean_exe = str(exe_path).rstrip("\\/")
+        Paths are read at runtime from JARVIS_UPD_* environment variables so accented
+        pt-BR names, ampersands, and parentheses never break cmd.exe parsing.
+        """
+        _ = (source_dir, dest_dir, exe_path)
+        script_path = self.temp_dir / "updater.bat"
 
         # Windows batch file to sync binaries while avoiding open file locks.
         # Avoids tasklist/taskkill because WMI/RPC queries can hang indefinitely on Windows.
         # Instead, uses a short handle release pause and robocopy's native retry mechanism.
         script_content = f"""@echo off
+chcp 65001 >nul
 setlocal enabledelayedexpansion
 
-set "LOG_FILE={log_path}"
+set "LOG_FILE=!JARVIS_UPD_LOG!"
+if not defined LOG_FILE set "LOG_FILE=%~dp0updater.log"
+
 echo [%date% %time%] [Jarvis Updater] Iniciando processo de atualizacao... > "!LOG_FILE!" 2>&1
 echo [%date% %time%] PID alvo: {pid} >> "!LOG_FILE!" 2>&1
-echo [%date% %time%] Origem: {clean_source} >> "!LOG_FILE!" 2>&1
-echo [%date% %time%] Destino: {clean_dest} >> "!LOG_FILE!" 2>&1
-echo [%date% %time%] Executavel: {clean_exe} >> "!LOG_FILE!" 2>&1
+if not defined JARVIS_UPD_SRC (
+    echo [%date% %time%] Variavel JARVIS_UPD_SRC nao definida. Abortando. >> "!LOG_FILE!" 2>&1
+    exit /b 1
+)
+if not defined JARVIS_UPD_DST (
+    echo [%date% %time%] Variavel JARVIS_UPD_DST nao definida. Abortando. >> "!LOG_FILE!" 2>&1
+    exit /b 1
+)
+echo [%date% %time%] Origem: !JARVIS_UPD_SRC! >> "!LOG_FILE!" 2>&1
+echo [%date% %time%] Destino: !JARVIS_UPD_DST! >> "!LOG_FILE!" 2>&1
+echo [%date% %time%] Executavel: !JARVIS_UPD_EXE! >> "!LOG_FILE!" 2>&1
 
 echo [%date% %time%] Aguardando encerramento do processo e liberacao de handles... >> "!LOG_FILE!" 2>&1
 ping 127.0.0.1 -n 3 >nul 2>&1
 
-echo [%date% %time%] Copiando novos arquivos para {clean_dest}... >> "!LOG_FILE!" 2>&1
-robocopy "{clean_source}" "{clean_dest}" /E /XD "{clean_source}\\data" "{clean_dest}\\data" "{clean_source}\\logs" "{clean_dest}\\logs" .git /XF .env config.yaml portable.flag /R:5 /W:1 /NFL /NDL /NJS /NJH /nc /ns /np >> "!LOG_FILE!" 2>&1
+echo [%date% %time%] Copiando novos arquivos para !JARVIS_UPD_DST!... >> "!LOG_FILE!" 2>&1
+robocopy "!JARVIS_UPD_SRC!" "!JARVIS_UPD_DST!" /E /XD "!JARVIS_UPD_SRC!\\data" "!JARVIS_UPD_DST!\\data" "!JARVIS_UPD_SRC!\\logs" "!JARVIS_UPD_DST!\\logs" .git /XF .env config.yaml portable.flag /R:5 /W:1 /NFL /NDL /NJS /NJH /nc /ns /np >> "!LOG_FILE!" 2>&1
 set "RC=!ERRORLEVEL!"
 echo [%date% %time%] Codigo de retorno do robocopy: !RC! >> "!LOG_FILE!" 2>&1
 
-if exist "{clean_source}\\data\\media" (
-    echo [%date% %time%] Sincronizando catalogo de midia em {clean_dest}\\data\\media... >> "!LOG_FILE!" 2>&1
-    robocopy "{clean_source}\\data\\media" "{clean_dest}\\data\\media" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /nc /ns /np >> "!LOG_FILE!" 2>&1
+if exist "!JARVIS_UPD_SRC!\\data\\media" (
+    echo [%date% %time%] Sincronizando catalogo de midia em !JARVIS_UPD_DST!\\data\\media... >> "!LOG_FILE!" 2>&1
+    robocopy "!JARVIS_UPD_SRC!\\data\\media" "!JARVIS_UPD_DST!\\data\\media" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /nc /ns /np >> "!LOG_FILE!" 2>&1
 )
 
 if !RC! LEQ 7 (
     echo [%date% %time%] Atualizacao concluida com sucesso! >> "!LOG_FILE!" 2>&1
-    echo [%date% %time%] Reiniciando Jarvis em {clean_exe}... >> "!LOG_FILE!" 2>&1
-    cd /d "{clean_dest}"
-    if exist "{clean_exe}" (
-        start "" /D "{clean_dest}" "{clean_exe}"
+    if exist "!JARVIS_UPD_SRC!" (
+        rd /s /q "!JARVIS_UPD_SRC!" >nul 2>&1
+    )
+    if exist "%~dp0extracted" (
+        rd /s /q "%~dp0extracted" >nul 2>&1
+    )
+    if exist "%~dp0update_package.zip" (
+        del /f /q "%~dp0update_package.zip" >nul 2>&1
+    )
+    echo [%date% %time%] Reiniciando Jarvis em !JARVIS_UPD_EXE!... >> "!LOG_FILE!" 2>&1
+    cd /d "!JARVIS_UPD_DST!"
+    if exist "!JARVIS_UPD_EXE!" (
+        start "" /D "!JARVIS_UPD_DST!" "!JARVIS_UPD_EXE!"
     ) else (
-        echo [%date% %time%] Executavel {clean_exe} nao encontrado para iniciar. >> "!LOG_FILE!" 2>&1
+        echo [%date% %time%] Executavel !JARVIS_UPD_EXE! nao encontrado para iniciar. >> "!LOG_FILE!" 2>&1
     )
 ) else (
     echo [%date% %time%] Falha critica ao copiar arquivos pelo robocopy: erro !RC! >> "!LOG_FILE!" 2>&1
@@ -384,6 +458,12 @@ exit /b 0
             exe_path=target_exe,
         )
 
+        env = os.environ.copy()
+        env["JARVIS_UPD_SRC"] = str(source_dir).rstrip("\\/")
+        env["JARVIS_UPD_DST"] = str(target_dest).rstrip("\\/")
+        env["JARVIS_UPD_EXE"] = str(target_exe).rstrip("\\/")
+        env["JARVIS_UPD_LOG"] = str(self.temp_dir / "updater.log")
+
         creation_flags = 0
         if sys.platform == "win32":
             creation_flags = (
@@ -392,8 +472,10 @@ exit /b 0
 
         comspec = os.environ.get("COMSPEC", "cmd.exe")
         subprocess.Popen(
-            [comspec, "/c", str(script_path)],
+            [comspec, "/c", script_path.name],
+            cwd=str(self.temp_dir),
             creationflags=creation_flags,
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

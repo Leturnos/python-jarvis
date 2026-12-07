@@ -6,6 +6,7 @@ from core.execution.execution_plan import (
     ExecutionStep,
     RiskLevel,
     StepType,
+    parse_risk_level,
 )
 from core.plugins.plugin_manager import plugin_manager
 from core.shared.constants import AppRegistry, Timing
@@ -94,12 +95,19 @@ class PlanBuilder:
                 "Caminho do terminal Warp não está configurado. Verifique o arquivo config.yaml."
             )
 
-        commands = action_config.get("commands", [])
+        raw_commands = action_config.get("commands")
+        commands = (
+            [str(c) for c in raw_commands if c is not None]
+            if isinstance(raw_commands, list)
+            else []
+        )
+        risk_level = parse_risk_level(action_config.get("risk_level", "safe"))
         steps = []
         steps.append(
             ExecutionStep(
                 type=StepType.OPEN_APP,
-                payload={"target": warp_path},
+                payload={"target": str(warp_path)},
+                step_risk=risk_level,
                 description="Open Terminal",
             )
         )
@@ -107,6 +115,7 @@ class PlanBuilder:
             ExecutionStep(
                 type=StepType.WAIT,
                 payload={"duration": Timing.WARP_STARTUP_DELAY},
+                step_risk=risk_level,
                 description="Wait for Terminal to load",
             )
         )
@@ -114,6 +123,7 @@ class PlanBuilder:
             ExecutionStep(
                 type=StepType.HOTKEY,
                 payload={"keys": AppRegistry.WARP_NEW_TAB_SHORTCUT},
+                step_risk=risk_level,
                 description="Open new tab",
             )
         )
@@ -121,6 +131,7 @@ class PlanBuilder:
             ExecutionStep(
                 type=StepType.WAIT,
                 payload={"duration": Timing.WARP_TAB_CREATION},
+                step_risk=risk_level,
                 description="Wait for tab animation",
             )
         )
@@ -130,6 +141,7 @@ class PlanBuilder:
                 ExecutionStep(
                     type=StepType.TYPE_AND_ENTER,
                     payload={"text": cmd},
+                    step_risk=risk_level,
                     description=f"Run: {cmd}",
                 )
             )
@@ -137,30 +149,34 @@ class PlanBuilder:
                 ExecutionStep(
                     type=StepType.WAIT,
                     payload={"duration": Timing.WARP_CMD_EXECUTION},
+                    step_risk=risk_level,
                     description="Wait for command",
                 )
             )
 
+        intent_val = action_config.get("intent")
         return ExecutionPlan(
-            intent=action_config.get("intent", "warp_workflow"),
+            intent=str(intent_val) if intent_val is not None else "warp_workflow",
             explanation="Iniciando fluxo de trabalho no terminal",
             steps=steps,
-            global_risk=RiskLevel.SAFE,
+            global_risk=risk_level,
             schema_version="1.1",
         )
 
     def build_system_plan(self, action_config: dict[str, Any]) -> ExecutionPlan:
-        commands = action_config.get("commands", [])
-        risk_level_str = action_config.get("risk_level", "safe")
-        try:
-            risk_level = RiskLevel(risk_level_str)
-        except ValueError:
-            risk_level = RiskLevel.SAFE
+        raw_commands = action_config.get("commands")
+        commands = (
+            [str(c) for c in raw_commands if c is not None]
+            if isinstance(raw_commands, list)
+            else []
+        )
+        risk_level = parse_risk_level(action_config.get("risk_level", "safe"))
 
         steps = [
             ExecutionStep(
                 type=StepType.COMMAND,
                 payload={"command": cmd},
+                step_risk=risk_level,
                 description=f"Execute: {cmd}",
             )
             for cmd in commands
@@ -168,9 +184,12 @@ class PlanBuilder:
 
         if steps and all(is_action_trusted(step, self.config) for step in steps):
             risk_level = RiskLevel.SAFE
+            for step in steps:
+                step.step_risk = RiskLevel.SAFE
 
+        intent_val = action_config.get("intent")
         return ExecutionPlan(
-            intent=action_config.get("intent", "system_cmd"),
+            intent=str(intent_val) if intent_val is not None else "system_cmd",
             explanation="Executando comando de sistema",
             steps=steps,
             global_risk=risk_level,
@@ -185,55 +204,116 @@ class PlanBuilder:
         if not actions:
             raise BusinessError(f"No actions found for plugin intent '{intent_name}'.")
 
+        risk_level = parse_risk_level(action_config.get("risk_level", "safe"))
+
         steps = []
         for action in actions:
             a_type = action.get("type")
-            if a_type == "system_open":
-                payload = {"target": action.get("target")}
-                if "window_state" in action:
-                    payload["window_state"] = action.get("window_state")
-                if "window_title_pattern" in action:
-                    payload["window_title_pattern"] = action.get("window_title_pattern")
-                if "process_name" in action:
-                    payload["process_name"] = action.get("process_name")
-                steps.append(ExecutionStep(type=StepType.OPEN_APP, payload=payload))
+            if a_type in ("system_open", "open_app"):
+                target_val = action.get("target")
+                payload: dict[str, Any] = {
+                    "target": str(target_val) if target_val is not None else ""
+                }
+                for opt_key in (
+                    "window_state",
+                    "window_title_pattern",
+                    "process_name",
+                ):
+                    opt_val = action.get(opt_key)
+                    if opt_val is not None:
+                        payload[opt_key] = str(opt_val)
+                steps.append(
+                    ExecutionStep(
+                        type=StepType.OPEN_APP, payload=payload, step_risk=risk_level
+                    )
+                )
             elif a_type == "wait":
+                dur_val = action.get("duration", 1.0)
+                try:
+                    duration = float(dur_val) if dur_val is not None else 1.0
+                except (ValueError, TypeError):
+                    duration = 1.0
                 steps.append(
                     ExecutionStep(
                         type=StepType.WAIT,
-                        payload={"duration": action.get("duration", 1.0)},
+                        payload={"duration": duration},
+                        step_risk=risk_level,
                     )
                 )
-            elif a_type == "keyboard_shortcut":
+            elif a_type in ("keyboard_shortcut", "hotkey"):
+                raw_keys = action.get("keys", [])
+                keys = (
+                    [str(k) for k in raw_keys if k is not None]
+                    if isinstance(raw_keys, list)
+                    else [str(raw_keys)]
+                    if raw_keys is not None and raw_keys != ""
+                    else []
+                )
                 steps.append(
                     ExecutionStep(
-                        type=StepType.HOTKEY, payload={"keys": action.get("keys", [])}
+                        type=StepType.HOTKEY,
+                        payload={"keys": keys},
+                        step_risk=risk_level,
                     )
                 )
             elif a_type == "type_and_enter":
+                text_val = action.get("text")
                 steps.append(
                     ExecutionStep(
                         type=StepType.TYPE_AND_ENTER,
-                        payload={"text": action.get("text", "")},
+                        payload={"text": str(text_val) if text_val is not None else ""},
+                        step_risk=risk_level,
                     )
                 )
-            # execute system command step
-            elif a_type == "system_exec":
+            elif a_type in ("system_exec", "command"):
+                cmd_val = action.get("command")
                 steps.append(
                     ExecutionStep(
                         type=StepType.COMMAND,
-                        payload={"command": action.get("command", "")},
+                        payload={
+                            "command": str(cmd_val) if cmd_val is not None else ""
+                        },
+                        step_risk=risk_level,
                     )
                 )
-
-        risk_level_str = action_config.get("risk_level", "safe")
-        try:
-            risk_level = RiskLevel(risk_level_str)
-        except ValueError:
-            risk_level = RiskLevel.SAFE
+            elif a_type == "write":
+                text_val = action.get("text")
+                steps.append(
+                    ExecutionStep(
+                        type=StepType.WRITE,
+                        payload={"text": str(text_val) if text_val is not None else ""},
+                        step_risk=risk_level,
+                    )
+                )
+            elif a_type == "navigate":
+                target_val = action.get("target")
+                steps.append(
+                    ExecutionStep(
+                        type=StepType.NAVIGATE,
+                        payload={
+                            "target": str(target_val) if target_val is not None else ""
+                        },
+                        step_risk=risk_level,
+                    )
+                )
+            elif a_type == "focus_window":
+                target_val = action.get("target")
+                steps.append(
+                    ExecutionStep(
+                        type=StepType.FOCUS_WINDOW,
+                        payload={
+                            "target": str(target_val) if target_val is not None else ""
+                        },
+                        step_risk=risk_level,
+                    )
+                )
+            else:
+                raise BusinessError(f"Unsupported plugin action type '{a_type}'.")
 
         if steps and all(is_action_trusted(step, self.config) for step in steps):
             risk_level = RiskLevel.SAFE
+            for step in steps:
+                step.step_risk = RiskLevel.SAFE
 
         return ExecutionPlan(
             intent=intent_name,

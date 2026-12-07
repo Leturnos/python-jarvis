@@ -196,6 +196,7 @@ class SettingsTab(QWidget):
     restart_requested = Signal()
     update_restart_requested = Signal(Path)
     update_checked = Signal(object)
+    update_check_failed = Signal(str)
     update_progress = Signal(int, int)
     update_extracting = Signal()
     update_download_finished = Signal(object)
@@ -1393,8 +1394,10 @@ class SettingsTab(QWidget):
         self.update_mgr = UpdateManager()
         self.pref_mgr = UpdatePreferenceManager()
         self._latest_release: ReleaseInfo | None = None
+        self._is_downloading_update: bool = False
 
         self.update_checked.connect(self._on_update_check_finished)
+        self.update_check_failed.connect(self._on_update_check_failed)
         self.update_progress.connect(self._on_update_progress)
         self.update_extracting.connect(self._on_update_extracting)
         self.update_download_finished.connect(self._on_download_finished)
@@ -1986,7 +1989,13 @@ class SettingsTab(QWidget):
             )
             return
         secret_name = f"{prov.upper()}_API_KEY"
-        KeyringManager.set_secret("python-jarvis", secret_name, key_val)
+        if not KeyringManager.set_secret("python-jarvis", secret_name, key_val):
+            show_error(
+                "Erro ao salvar chave",
+                f"Não foi possível salvar a chave de {prov_label} no Keyring do sistema.",
+                parent=self.window(),
+            )
+            return
         self.api_key_input.clear()
         show_success(
             "Chave salva",
@@ -2055,6 +2064,8 @@ class SettingsTab(QWidget):
         )
 
     def _on_check_update_clicked(self) -> None:
+        if self._is_downloading_update:
+            return
         self.check_update_btn.setEnabled(False)
         self.update_status_label.setText("Buscando atualizações no GitHub...")
         threading.Thread(target=self._check_updates_async, daemon=True).start()
@@ -2062,18 +2073,22 @@ class SettingsTab(QWidget):
     def _check_updates_async(self) -> None:
         try:
             info = self.update_mgr.check_for_updates()
-            self.pref_mgr.record_check()
+            if info is not None:
+                self.pref_mgr.record_check()
             self.update_checked.emit(info)
         except Exception as e:
-            self.update_failed.emit(str(e))
+            self.update_check_failed.emit(str(e))
 
     def _check_updates_sync(self) -> None:
         """Synchronous check helper used in unit tests."""
         info = self.update_mgr.check_for_updates()
-        self.pref_mgr.record_check()
+        if info is not None:
+            self.pref_mgr.record_check()
         self._on_update_check_finished(info)
 
     def _on_update_check_finished(self, info: ReleaseInfo | None) -> None:
+        if self._is_downloading_update:
+            return
         self.check_update_btn.setEnabled(True)
         if info is None:
             self.update_status_label.setText(
@@ -2098,6 +2113,13 @@ class SettingsTab(QWidget):
             self.apply_update_btn.setVisible(False)
             self.snooze_btn.setVisible(False)
 
+    def _on_update_check_failed(self, err_msg: str) -> None:
+        if self._is_downloading_update:
+            return
+        self.check_update_btn.setEnabled(True)
+        self.update_status_label.setText(f"Falha ao verificar atualizações: {err_msg}")
+        show_error("Erro ao verificar atualizações", err_msg, parent=self.window())
+
     def _on_snooze_clicked(self) -> None:
         self.pref_mgr.snooze(24.0)
         self.snooze_btn.setVisible(False)
@@ -2108,7 +2130,10 @@ class SettingsTab(QWidget):
         )
 
     def _download_and_apply_update(self) -> None:
-        if not self._latest_release or not self._latest_release.download_url:
+        if self._is_downloading_update:
+            return
+        release = self._latest_release
+        if not release or not release.download_url:
             show_warning(
                 "Atualização indisponível",
                 "Nenhum pacote de atualização disponível para download.",
@@ -2116,6 +2141,7 @@ class SettingsTab(QWidget):
             )
             return
 
+        self._is_downloading_update = True
         self.apply_update_btn.setEnabled(False)
         self.check_update_btn.setEnabled(False)
         self.update_progress_bar.setVisible(True)
@@ -2129,9 +2155,8 @@ class SettingsTab(QWidget):
                     if total > 0:
                         self.update_progress.emit(downloaded, total)
 
-                assert self._latest_release is not None
                 zip_path = self.update_mgr.download_and_verify(
-                    self._latest_release,
+                    release,
                     progress_callback=_prog,
                 )
                 self.update_extracting.emit()
@@ -2157,11 +2182,13 @@ class SettingsTab(QWidget):
     def _on_download_finished(self, extracted_dir: object) -> None:
         self.update_status_label.setText("Aplicando atualização e reiniciando...")
         if isinstance(extracted_dir, Path):
+            self._is_downloading_update = False
             self.update_restart_requested.emit(extracted_dir)
         else:
             self._on_update_failed("Diretório de arquivos extraídos inválido.")
 
     def _on_update_failed(self, err_msg: str) -> None:
+        self._is_downloading_update = False
         self.check_update_btn.setEnabled(True)
         self.apply_update_btn.setEnabled(True)
         self.update_progress_bar.setVisible(False)

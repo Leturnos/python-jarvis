@@ -5,7 +5,7 @@ from core.cache.sqlite_cache import SQLiteLLMCache
 from core.media.providers.spotify import SpotifyProvider
 from core.plugins.macro_manager import MacroManager
 from core.plugins.plugin_manager import PluginManager
-from core.shared.paths import get_app_root
+from core.shared.paths import get_app_root, get_user_plugins_dir
 from core.shared.sqlite_base import SQLiteBase
 
 
@@ -52,9 +52,10 @@ def test_macro_manager_resolves_against_app_root_when_cwd_is_arbitrary(
     monkeypatch.chdir(fake_system32)
 
     mm = MacroManager()
-    expected_macros_path = str(get_app_root() / "plugins" / "macros.yaml")
+    expected_macros_path = str(get_user_plugins_dir() / "macros.yaml")
     assert mm.macros_path == expected_macros_path
     assert not (fake_system32 / "plugins").exists()
+    assert not (fake_system32 / "custom_plugins").exists()
 
 
 def test_macro_manager_custom_paths(tmp_path, monkeypatch):
@@ -196,3 +197,75 @@ def test_get_user_config_path_and_log_dir_portable_mode(tmp_path, monkeypatch):
 
         log_dir = get_log_dir()
         assert log_dir == fake_app_root / "logs"
+
+
+def test_manage_autostart_uses_context_manager_and_minimal_permissions(tmp_path):
+    import sys
+    from unittest.mock import MagicMock
+
+    from core.shared import utils
+
+    mock_key = MagicMock()
+    mock_key.__enter__.return_value = mock_key
+
+    with (
+        patch.object(utils, "winreg") as mock_winreg,
+        patch.object(sys, "frozen", True, create=True),
+        patch.object(sys, "executable", str(tmp_path / "Jarvis.exe")),
+    ):
+        mock_winreg.HKEY_CURRENT_USER = 1
+        mock_winreg.KEY_SET_VALUE = 2
+        mock_winreg.REG_SZ = 1
+        mock_winreg.OpenKey.return_value = mock_key
+
+        res = utils.manage_autostart(enable=True)
+        assert "successfully added" in res
+        mock_winreg.OpenKey.assert_called_once_with(
+            1, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, 2
+        )
+        mock_key.__exit__.assert_called_once()
+
+
+def test_manage_autostart_disable_safe_unlink_and_closes_key(tmp_path):
+    from unittest.mock import MagicMock
+
+    from core.shared import utils
+
+    mock_key = MagicMock()
+    mock_key.__enter__.return_value = mock_key
+    res_dir = tmp_path / "resources"
+    res_dir.mkdir()
+
+    with (
+        patch.object(utils, "winreg") as mock_winreg,
+        patch.object(utils, "get_resources_dir", return_value=res_dir),
+    ):
+        mock_winreg.HKEY_CURRENT_USER = 1
+        mock_winreg.KEY_SET_VALUE = 2
+        mock_winreg.OpenKey.return_value = mock_key
+
+        # Even when launcher.vbs does not exist, safe unlink must not fail
+        res = utils.manage_autostart(enable=False)
+        assert "removed from Startup" in res
+        mock_key.__exit__.assert_called_once()
+
+
+def test_is_autostart_enabled_check_closes_key_on_missing_value():
+    from unittest.mock import MagicMock
+
+    from core.shared import utils
+
+    mock_key = MagicMock()
+    mock_key.__enter__.return_value = mock_key
+
+    with patch.object(utils, "winreg") as mock_winreg:
+        mock_winreg.HKEY_CURRENT_USER = 1
+        mock_winreg.KEY_READ = 131097
+        mock_winreg.OpenKey.return_value = mock_key
+        mock_winreg.QueryValueEx.side_effect = FileNotFoundError()
+
+        assert utils.is_autostart_enabled_check() is False
+        mock_winreg.OpenKey.assert_called_once_with(
+            1, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, 131097
+        )
+        mock_key.__exit__.assert_called_once()

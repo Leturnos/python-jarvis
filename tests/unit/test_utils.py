@@ -145,6 +145,7 @@ def test_manage_autostart_frozen_mode(mock_winreg):
         patch("builtins.open") as mock_open_file,
     ):
         mock_key = MagicMock()
+        mock_key.__enter__.return_value = mock_key
         mock_winreg.OpenKey.return_value = mock_key
 
         msg = manage_autostart(enable=True)
@@ -157,7 +158,7 @@ def test_manage_autostart_frozen_mode(mock_winreg):
             mock_winreg.REG_SZ,
             r'"C:\Jarvis\Jarvis.exe" --hidden',
         )
-        mock_winreg.CloseKey.assert_called_once_with(mock_key)
+        mock_key.__exit__.assert_called_once()
         mock_open_file.assert_not_called()
 
 
@@ -189,6 +190,7 @@ def test_manage_autostart_dev_mode(
         mock_dispatch.return_value = mock_shell
 
         mock_key = MagicMock()
+        mock_key.__enter__.return_value = mock_key
         mock_winreg.OpenKey.return_value = mock_key
 
         msg = manage_autostart(enable=True)
@@ -206,7 +208,7 @@ def test_manage_autostart_dev_mode(
         mock_winreg.SetValueEx.assert_called_once_with(
             mock_key, "JarvisAI", 0, mock_winreg.REG_SZ, '"fake_shortcut.lnk"'
         )
-        mock_winreg.CloseKey.assert_called_once_with(mock_key)
+        mock_key.__exit__.assert_called_once()
 
         # 4. Verify the exact content written to launcher.vbs
         mock_file_open.assert_called_once()
@@ -237,14 +239,15 @@ def test_manage_autostart_disable_success(
     mock_get_resources.return_value = mock_res_dir
 
     mock_key = MagicMock()
+    mock_key.__enter__.return_value = mock_key
     mock_winreg.OpenKey.return_value = mock_key
 
     msg = manage_autostart(enable=False)
 
     assert "Jarvis removed from Startup" in msg
-    mock_vbs_path.unlink.assert_called_once()
+    mock_vbs_path.unlink.assert_called_once_with(missing_ok=True)
     mock_winreg.DeleteValue.assert_called_once_with(mock_key, "JarvisAI")
-    mock_winreg.CloseKey.assert_called_once_with(mock_key)
+    mock_key.__exit__.assert_called_once()
 
 
 @patch("core.shared.utils.winreg")
@@ -266,14 +269,15 @@ def test_manage_autostart_disable_not_found(
     mock_get_resources.return_value = mock_res_dir
 
     mock_key = MagicMock()
+    mock_key.__enter__.return_value = mock_key
     mock_winreg.OpenKey.return_value = mock_key
     mock_winreg.DeleteValue.side_effect = FileNotFoundError()
 
     msg = manage_autostart(enable=False)
 
     assert "Jarvis was not in Startup" in msg
-    mock_vbs_path.unlink.assert_not_called()
-    mock_winreg.CloseKey.assert_called_once_with(mock_key)
+    mock_vbs_path.unlink.assert_called_once_with(missing_ok=True)
+    mock_key.__exit__.assert_called_once()
 
 
 @patch("core.shared.utils.winreg")
@@ -289,12 +293,13 @@ def test_manage_autostart_exception(mock_gen_icon, mock_get_resources, mock_winr
 @patch("core.shared.utils.winreg")
 def test_is_autostart_enabled_check_true(mock_winreg):
     mock_key = MagicMock()
+    mock_key.__enter__.return_value = mock_key
     mock_winreg.OpenKey.return_value = mock_key
 
     assert is_autostart_enabled_check() is True
     mock_winreg.OpenKey.assert_called_once()
     mock_winreg.QueryValueEx.assert_called_once_with(mock_key, "JarvisAI")
-    mock_winreg.CloseKey.assert_called_once_with(mock_key)
+    mock_key.__exit__.assert_called_once()
 
 
 @patch("core.shared.utils.winreg")

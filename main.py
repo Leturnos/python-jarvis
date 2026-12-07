@@ -22,6 +22,7 @@ from core.audio.audio_engine import (
     load_wakeword_model,
     try_open_audio_stream,
 )
+from core.audio.portaudio_lock import terminate_pyaudio
 from core.audio.tts_engine import TTSEngine
 from core.controller import JarvisController
 from core.execution.dispatcher import ActionDispatcher
@@ -60,28 +61,29 @@ def qt_exception_hook(exctype: Any, value: Any, tb: Any) -> None:
 sys.excepthook = qt_exception_hook
 
 
-def bring_existing_window_to_center(hwnd: int) -> None:
+def bring_existing_window_to_center(hwnd: int, use_qt_message: bool = True) -> None:
     """Wakes, centers, and focuses an existing Jarvis window via native Qt message.
 
     Posting a registered Win32 message lets the owning Qt event loop call
     ``show_window()`` natively, preventing Qt/HWND visibility desync (frozen UI)
     when the window was previously hidden to the system tray.
     """
-    try:
+    if use_qt_message:
         try:
-            _, pid = win32process.GetWindowThreadProcessId(hwnd)
-            if pid:
-                ctypes.windll.user32.AllowSetForegroundWindow(int(pid))
-        except Exception:
-            pass
+            try:
+                _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                if pid:
+                    ctypes.windll.user32.AllowSetForegroundWindow(int(pid))
+            except Exception:
+                pass
 
-        msg_id = win32gui.RegisterWindowMessage(JARVIS_ACTIVATE_MESSAGE_NAME)
-        win32gui.PostMessage(hwnd, msg_id, 0, 0)
-        return
-    except Exception as e:
-        logger.debug(
-            f"Native activate PostMessage failed for window ({hwnd}): {e}. Falling back to Win32 restore."
-        )
+            msg_id = win32gui.RegisterWindowMessage(JARVIS_ACTIVATE_MESSAGE_NAME)
+            win32gui.PostMessage(hwnd, msg_id, 0, 0)
+            return
+        except Exception as e:
+            logger.debug(
+                f"Native activate PostMessage failed for window ({hwnd}): {e}. Falling back to Win32 restore."
+            )
 
     try:
         # Fallback for non-Qt windows (e.g. console fallback) or PostMessage failure
@@ -143,6 +145,32 @@ def run_controller_loop(
             app_controller.quit_app()
 
 
+def _resolve_startup_api_key(active_provider: str) -> bool:
+    """Ensures an API key exists in Keyring (migrating from .env only when missing).
+
+    Returns True when Jarvis should start in onboarding mode.
+    """
+    key_name = f"{active_provider.upper()}_API_KEY"
+    api_key = KeyringManager.get_secret("python-jarvis", key_name)
+    env_path = get_app_root() / ".env"
+    env_vals = dotenv_values(env_path)
+    env_key = env_vals.get(key_name)
+
+    if not api_key and env_key:
+        logger.info(f"Migrating {key_name} from local .env to secure Keyring.")
+        if KeyringManager.set_secret("python-jarvis", key_name, env_key):
+            logger.info(
+                f"Security tip: You can now remove {key_name} from your .env file."
+            )
+        return False
+    if not api_key and not env_key:
+        logger.warning(
+            f"{key_name} not found in Keyring or local .env. Starting Jarvis in onboarding mode."
+        )
+        return True
+    return False
+
+
 def main() -> None:
     # Anchor working directory to application root immediately on bootstrap
     os.chdir(get_app_root())
@@ -166,23 +194,7 @@ def main() -> None:
     # Transparent migration of the active LLM provider API key to Keyring on startup
     llm_config = config.get("llm", {})
     active_provider = llm_config.get("active_provider", "gemini")
-    key_name = f"{active_provider.upper()}_API_KEY"
-
-    api_key = KeyringManager.get_secret("python-jarvis", key_name)
-    env_path = get_app_root() / ".env"
-    env_vals = dotenv_values(env_path)
-    env_key = env_vals.get(key_name)
-
-    onboarding_mode = False
-    if env_key and (not api_key or env_key != api_key):
-        logger.info(f"Migrating {key_name} from local .env to secure Keyring.")
-        KeyringManager.set_secret("python-jarvis", key_name, env_key)
-        logger.info(f"Security tip: You can now remove {key_name} from your .env file.")
-    elif not api_key and not env_key:
-        logger.warning(
-            f"{key_name} not found in Keyring or local .env. Starting Jarvis in onboarding mode."
-        )
-        onboarding_mode = True
+    onboarding_mode = _resolve_startup_api_key(active_provider)
 
     mutex_name = r"Global\JarvisAI_SingleInstance_Mutex"
     is_restarting = "--restart" in sys.argv
@@ -194,16 +206,22 @@ def main() -> None:
             break
         if is_restarting and attempt < max_attempts - 1:
             try:
-                ctypes.windll.kernel32.CloseHandle(int(mutex))
+                mutex.Close()
             except Exception:
                 pass
             time.sleep(0.2)
         else:
-            hwnd = win32gui.FindWindow(None, "Painel do Jarvis") or win32gui.FindWindow(
-                None, app_title
-            )
-            if hwnd:
-                bring_existing_window_to_center(hwnd)
+            try:
+                mutex.Close()
+            except Exception:
+                pass
+            qt_hwnd = win32gui.FindWindow(None, "Painel do Jarvis")
+            if qt_hwnd:
+                bring_existing_window_to_center(qt_hwnd, use_qt_message=True)
+            else:
+                console_hwnd = win32gui.FindWindow(None, app_title)
+                if console_hwnd:
+                    bring_existing_window_to_center(console_hwnd, use_qt_message=False)
 
             logger.info("Jarvis is already running. Bringing it to foreground.")
             time.sleep(0.15)
@@ -212,7 +230,9 @@ def main() -> None:
     is_minimized = "--minimized" in sys.argv or "--hidden" in sys.argv
 
     if is_minimized:
-        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        get_console_window = ctypes.windll.kernel32.GetConsoleWindow
+        get_console_window.restype = ctypes.c_void_p
+        hwnd = get_console_window()
         if hwnd:
             win32gui.ShowWindow(hwnd, win32con.SW_HIDE)
 
@@ -260,6 +280,21 @@ def main() -> None:
             "Jarvis",
             "Nenhum modelo de palavra de ativação encontrado na pasta 'models/'. Reinstale o Jarvis.",
         )
+        if stream is not None:
+            try:
+                stream.stop_stream()
+                stream.close()
+            except Exception:
+                pass
+        if pa is not None:
+            try:
+                terminate_pyaudio(pa)
+            except Exception:
+                pass
+        try:
+            tts_engine.stop()
+        except Exception:
+            pass
         sys.exit(1)
 
     ui_adapter = JarvisUIAdapter(loaded_names)
@@ -305,8 +340,11 @@ def main() -> None:
     memory_config = config.get("runtime", {}).get("memory_monitor", {})
     mem_interval = memory_config.get("interval_seconds", 60)
     mem_threshold = memory_config.get("threshold_mb", 800.0)
+    enable_trim = memory_config.get("enable_working_set_trim", True)
     memory_monitor = MemoryMonitor(
-        interval_seconds=mem_interval, threshold_mb=mem_threshold
+        interval_seconds=mem_interval,
+        threshold_mb=mem_threshold,
+        enable_trim=bool(enable_trim),
     )
     memory_monitor.start()
 

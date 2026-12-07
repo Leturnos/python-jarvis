@@ -160,69 +160,66 @@ def manage_autostart(enable: bool = True) -> str:
     app_name = "JarvisAI"
 
     try:
-        key = winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_ALL_ACCESS
-        )
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            if not enable:
+                resources_dir = get_resources_dir()
+                vbs_path = resources_dir / "launcher.vbs"
+                try:
+                    vbs_path.unlink(missing_ok=True)
+                except OSError as unlink_err:
+                    logger.warning(f"Failed to remove {vbs_path}: {unlink_err}")
+                try:
+                    winreg.DeleteValue(key, app_name)
+                    logger.info("Removed Jarvis from Startup Registry.")
+                    return "Jarvis removed from Startup."
+                except FileNotFoundError:
+                    return "Jarvis was not in Startup."
 
-        if not enable:
+            # Enable: If frozen binary, point directly to the executable
+            if getattr(sys, "frozen", False):
+                cmd = f'"{sys.executable}" --hidden'
+                winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, cmd)
+                logger.info(
+                    f"Jarvis added to Startup Registry pointing to executable: {cmd}"
+                )
+                return "Jarvis successfully added to Startup!"
+
+            # Enable: Create the VBS launcher to run uv silently in dev mode
+            project_dir = get_app_root()
             resources_dir = get_resources_dir()
+            shortcut_path = str(resources_dir / "Jarvis.lnk")
             vbs_path = resources_dir / "launcher.vbs"
-            if vbs_path.exists():
-                vbs_path.unlink()
-            try:
-                winreg.DeleteValue(key, app_name)
-                winreg.CloseKey(key)
-                logger.info("Removed Jarvis from Startup Registry.")
-                return "Jarvis removed from Startup."
-            except FileNotFoundError:
-                winreg.CloseKey(key)
-                return "Jarvis was not in Startup."
+            icon_path = generate_icon_if_needed()
 
-        # Enable: If frozen binary, point directly to the executable
-        if getattr(sys, "frozen", False):
-            cmd = f'"{sys.executable}" --hidden'
-            winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, cmd)
-            winreg.CloseKey(key)
-            logger.info(
-                f"Jarvis added to Startup Registry pointing to executable: {cmd}"
-            )
-            return "Jarvis successfully added to Startup!"
-
-        # Enable: Create the VBS launcher to run uv silently in dev mode
-        project_dir = get_app_root()
-        resources_dir = get_resources_dir()
-        shortcut_path = str(resources_dir / "Jarvis.lnk")
-        vbs_path = resources_dir / "launcher.vbs"
-        icon_path = generate_icon_if_needed()
-
-        vbs_content = f"""Set objShell = WScript.CreateObject("WScript.Shell")
+            vbs_content = f"""Set objShell = WScript.CreateObject("WScript.Shell")
 objShell.CurrentDirectory = "{str(project_dir)}"
 objShell.Run "uv run main.py --hidden", 0, False
 """
-        with open(vbs_path, "w") as f:
-            f.write(vbs_content)
+            with open(vbs_path, "w") as f:
+                f.write(vbs_content)
 
-        # Enable: Create/Update the shortcut
-        shell = win32com.client.Dispatch("WScript.Shell")
-        shortcut = shell.CreateShortCut(shortcut_path)
+            # Enable: Create/Update the shortcut
+            shell = win32com.client.Dispatch("WScript.Shell")
+            shortcut = shell.CreateShortCut(shortcut_path)
 
-        # wscript.exe runs the VBS launcher without a console
-        shortcut.Targetpath = "wscript.exe"
-        shortcut.Arguments = f'"{str(vbs_path)}"'
-        shortcut.WorkingDirectory = str(project_dir)
-        shortcut.WindowStyle = 7  # Minimized
-        shortcut.IconLocation = f"{icon_path},0"
-        shortcut.Description = "Jarvis AI Assistant"
-        shortcut.save()
+            # wscript.exe runs the VBS launcher without a console
+            shortcut.Targetpath = "wscript.exe"
+            shortcut.Arguments = f'"{str(vbs_path)}"'
+            shortcut.WorkingDirectory = str(project_dir)
+            shortcut.WindowStyle = 7  # Minimized
+            shortcut.IconLocation = f"{icon_path},0"
+            shortcut.Description = "Jarvis AI Assistant"
+            shortcut.save()
 
-        # Set the Registry to point to the SHORTCUT in the resources folder
-        winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, f'"{shortcut_path}"')
-        winreg.CloseKey(key)
+            # Set the Registry to point to the SHORTCUT in the resources folder
+            winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, f'"{shortcut_path}"')
 
-        logger.info(f"Jarvis added to Startup Registry via VBS launcher: {vbs_path}")
-        return (
-            "Jarvis successfully added to Startup! (Check Settings -> Apps -> Startup)"
-        )
+            logger.info(
+                f"Jarvis added to Startup Registry via VBS launcher: {vbs_path}"
+            )
+            return "Jarvis successfully added to Startup! (Check Settings -> Apps -> Startup)"
 
     except Exception as e:
         logger.error(f"Failed to manage autostart registry: {e}")
@@ -234,10 +231,11 @@ def is_autostart_enabled_check() -> bool:
     key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
     app_name = "JarvisAI"
     try:
-        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ)
-        winreg.QueryValueEx(key, app_name)
-        winreg.CloseKey(key)
-        return True
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ
+        ) as key:
+            winreg.QueryValueEx(key, app_name)
+            return True
     except FileNotFoundError:
         return False
     except Exception:

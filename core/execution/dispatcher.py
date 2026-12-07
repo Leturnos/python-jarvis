@@ -6,6 +6,7 @@ orchestrating the execution of both static (wakeword-based) and dynamic
 """
 
 import json
+import threading
 from typing import Any
 
 from core.ai.command_resolver import CommandResolver
@@ -19,6 +20,7 @@ from core.execution.execution_plan import (
     ExecutionStep,
     RiskLevel,
     StepType,
+    parse_risk_level,
 )
 from core.execution.plan_builder import PlanBuilder, is_action_trusted
 from core.execution.step_executor import StepExecutor
@@ -78,6 +80,7 @@ class ActionDispatcher:
         self.last_plan: ExecutionPlan | None = None
         self._active_tool_replay: dict[str, Any] | None = None
         self._skip_tts_for_current_dynamic = False
+        self._auth_exec_state = threading.local()
         self._callbacks_bound = False
         self._bind_tool_callbacks()
 
@@ -167,6 +170,16 @@ class ActionDispatcher:
         if plan.global_risk == RiskLevel.BLOCKED:
             logger.warning("Plan blocked by PromptGuard!")
             self.tts_engine.speak("Ação bloqueada por segurança.")
+            history_manager.log_execution(
+                self.last_input_text,
+                self.last_input_source,
+                plan.intent,
+                plan.global_risk.value,
+                "blocked",
+                confidence=self.last_confidence,
+                error_msg="Policy Blocked",
+                action_json=json.dumps(plan.to_dict(), ensure_ascii=False),
+            )
             return False
 
         # Evaluate trusted apps scoping to lower risk if all steps are authorized
@@ -183,24 +196,60 @@ class ActionDispatcher:
             for step in orig_plan.steps:
                 step.step_risk = RiskLevel.SAFE
 
-        # 2. Check if Dry-run is needed
+        # 2. Check if Dry-run / mandatory confirmation is needed
         dry_run_config = self.config.get("dry_run", {})
+        if not isinstance(dry_run_config, dict):
+            dry_run_config = {}
 
-        require_confirmation = dry_run_config.get("enabled", True)
+        has_git_commit_step = any(
+            step.type == StepType.TOOL
+            and str(step.payload.get("tool_name") or "").strip().lower() == "git"
+            and isinstance(step.payload.get("parameters"), dict)
+            and str(step.payload["parameters"].get("action") or "").strip().lower()
+            == "commit"
+            for step in plan.steps
+        )
+
+        require_confirmation = bool(dry_run_config.get("enabled", True))
 
         if plan.global_risk == RiskLevel.SAFE and dry_run_config.get(
             "bypass_for_safe_intents", True
         ):
             require_confirmation = False
 
+        if plan.global_risk == RiskLevel.DANGEROUS or has_git_commit_step:
+            require_confirmation = True
+
         if require_confirmation:
             if not self._confirm_dry_run(plan):
                 logger.info("Plan rejected by user.")
+                history_manager.log_execution(
+                    self.last_input_text,
+                    self.last_input_source,
+                    plan.intent,
+                    plan.global_risk.value,
+                    "denied",
+                    confidence=self.last_confidence,
+                    error_msg="User Refused",
+                    action_json=json.dumps(plan.to_dict(), ensure_ascii=False),
+                )
                 state_manager.set_state(JarvisState.IDLE)
                 return False
 
-        # 3. Execute
-        return bool(self.execute_plan(plan))
+        # 3. Execute (thread-local flag prevents cross-thread authorization leakage)
+        auth_state = getattr(self, "_auth_exec_state", None)
+        prev_authorized = (
+            bool(getattr(auth_state, "executing_authorized_plan", False))
+            if auth_state is not None
+            else False
+        )
+        if auth_state is not None:
+            auth_state.executing_authorized_plan = True
+        try:
+            return bool(self.execute_plan(plan))
+        finally:
+            if auth_state is not None:
+                auth_state.executing_authorized_plan = prev_authorized
 
     def _confirm_dry_run(self, plan: ExecutionPlan) -> bool:
         """Requests user confirmation for the execution plan."""
@@ -222,12 +271,12 @@ class ActionDispatcher:
 
         self.active_dialog = SecurityDialog(action_desc)
         self.waiting_for_auth = True
-
-        # UI blocks here (main.py now handles the voice confirmation via active_dialog)
-        result = self.active_dialog.ask()
-
-        self.waiting_for_auth = False
-        self.active_dialog = None
+        try:
+            # UI blocks here (controller handles voice confirmation via active_dialog)
+            result = self.active_dialog.ask()
+        finally:
+            self.waiting_for_auth = False
+            self.active_dialog = None
         return bool(result)
 
     @time_it
@@ -256,7 +305,36 @@ class ActionDispatcher:
                     f"Step {i + 1}/{len(plan.steps)}: {step.type.value} - {step.description or ''}"
                 )
 
-                success = self.step_executor.execute_step(step)
+                exec_step = step
+                auth_state = getattr(self, "_auth_exec_state", None)
+                is_authorized_plan = bool(
+                    getattr(auth_state, "executing_authorized_plan", False)
+                    if auth_state is not None
+                    else False
+                )
+                if is_authorized_plan and step.type == StepType.TOOL:
+                    t_name = str(step.payload.get("tool_name") or "").strip().lower()
+                    t_params = step.payload.get("parameters")
+                    if (
+                        t_name == "git"
+                        and isinstance(t_params, dict)
+                        and str(t_params.get("action") or "").strip().lower()
+                        == "commit"
+                        and step.step_risk
+                        in (RiskLevel.MEDIUM, RiskLevel.HIGH, RiskLevel.DANGEROUS)
+                    ):
+                        exec_params = {
+                            k: v for k, v in t_params.items() if k != "authorized"
+                        }
+                        exec_params["authorized"] = True
+                        exec_step = ExecutionStep(
+                            type=step.type,
+                            payload={**step.payload, "parameters": exec_params},
+                            step_risk=step.step_risk,
+                            description=step.description,
+                        )
+
+                success = self.step_executor.execute_step(exec_step)
                 if not success:
                     logger.error(f"Step {i + 1} failed. Aborting plan.")
                     state_manager.set_state(
@@ -310,6 +388,16 @@ class ActionDispatcher:
             return True
         except Exception as e:
             logger.error(f"Critical error during plan execution: {e}")
+            history_manager.log_execution(
+                self.last_input_text,
+                self.last_input_source,
+                plan.intent,
+                plan.global_risk.value,
+                "failed",
+                confidence=self.last_confidence,
+                error_msg=str(e),
+                action_json=action_json,
+            )
             state_manager.set_state(JarvisState.ERROR, context={"error": str(e)})
             return False
 
@@ -443,10 +531,13 @@ class ActionDispatcher:
 
     # check authorization for dangerous actions
     def _check_authorization(self, action_config: dict[str, Any]) -> bool:
-        risk_level = action_config.get("risk_level", "safe")
-        intent = action_config.get("intent", action_config.get("action", "unknown"))
+        risk_enum = parse_risk_level(action_config.get("risk_level", "safe"))
+        risk_level = risk_enum.value
+        intent = str(
+            action_config.get("intent") or action_config.get("action") or "unknown"
+        )
 
-        if risk_level == "blocked":
+        if risk_enum == RiskLevel.BLOCKED:
             logger.warning("Blocked action detected!")
             self.tts_engine.speak(
                 "Atenção: Ação catastrófica detectada. Comando bloqueado por segurança."
@@ -462,7 +553,7 @@ class ActionDispatcher:
             )
             return False
 
-        if risk_level == "dangerous":
+        if risk_enum == RiskLevel.DANGEROUS:
             logger.warning("Dangerous action detected! Requesting authorization...")
             state_manager.set_state(
                 JarvisState.CONFIRMING_DRY_RUN, context={"intent": intent}
@@ -470,19 +561,19 @@ class ActionDispatcher:
 
             self.tts_engine.speak("Ação perigosa detectada. Deseja autorizar?")
 
-            action_desc = action_config.get(
-                "description",
-                action_config.get(
-                    "intent", action_config.get("action", "Ação do sistema")
-                ),
+            action_desc = str(
+                action_config.get("description")
+                or action_config.get("intent")
+                or action_config.get("action")
+                or "Ação do sistema"
             )
             self.active_dialog = SecurityDialog(action_desc)
             self.waiting_for_auth = True
-
-            result = self.active_dialog.ask()
-
-            self.waiting_for_auth = False
-            self.active_dialog = None
+            try:
+                result = self.active_dialog.ask()
+            finally:
+                self.waiting_for_auth = False
+                self.active_dialog = None
 
             if not result:
                 state_manager.set_state(JarvisState.IDLE)
@@ -499,8 +590,20 @@ class ActionDispatcher:
 
         return True
 
+    def _build_plan_for_config(
+        self, action_config: dict[str, Any]
+    ) -> ExecutionPlan | None:
+        action_type = action_config.get("action")
+        if action_type == "warp":
+            return self.plan_builder.build_warp_plan(action_config)
+        if action_type == "system":
+            return self.plan_builder.build_system_plan(action_config)
+        if action_type == "plugin":
+            return self.plan_builder.build_plugin_plan(action_config)
+        return None
+
     def handle(self, wakeword_name: str, confidence: float = 1.0) -> None:
-        """Handles a static wakeword command by building its plan and executing."""
+        """Handles a static wakeword command by building its plan and executing via handle_plan."""
         logger.info(f"Dispatching action for: {wakeword_name}")
         self.last_confidence = confidence
         self.last_input_text = wakeword_name
@@ -514,23 +617,20 @@ class ActionDispatcher:
 
         action_config = wakewords[wakeword_name]
 
-        if not self._check_authorization(action_config):
+        if (
+            parse_risk_level(action_config.get("risk_level", "safe"))
+            == RiskLevel.BLOCKED
+        ):
+            self._check_authorization(action_config)
             return
 
-        action_type = action_config.get("action")
         try:
-            if action_type == "warp":
-                plan = self.plan_builder.build_warp_plan(action_config)
-                self.execute_plan(plan)
-            elif action_type == "system":
-                plan = self.plan_builder.build_system_plan(action_config)
-                self.execute_plan(plan)
-            elif action_type == "plugin":
-                plan = self.plan_builder.build_plugin_plan(action_config)
-                self.execute_plan(plan)
-            else:
-                logger.error(f"Unknown action: {action_type}")
+            plan = self._build_plan_for_config(action_config)
+            if plan is None:
+                logger.error(f"Unknown action: {action_config.get('action')}")
                 self.tts_engine.speak("Tipo de ação desconhecida.")
+                return
+            self.handle_plan(plan)
         except BusinessError as e:
             logger.error(f"Failed to build plan for static action: {e}")
             self.tts_engine.speak(str(e))
@@ -540,7 +640,7 @@ class ActionDispatcher:
         self.handle_dynamic(action_config)
 
     def handle_dynamic(self, action_config: dict[str, Any]) -> None:
-        """Handles a dynamic action by building its plan and executing."""
+        """Handles a dynamic action by building its plan and routing through handle_plan."""
         logger.info(f"Dispatching dynamic action: {action_config}")
 
         type_hint = action_config.get("type", "action")
@@ -580,20 +680,19 @@ class ActionDispatcher:
             )
             return
 
-        if not self._check_authorization(action_config):
+        if (
+            parse_risk_level(action_config.get("risk_level", "safe"))
+            == RiskLevel.BLOCKED
+        ):
+            self._check_authorization(action_config)
             return
 
-        action_type = action_config.get("action")
         try:
-            if action_type == "warp":
-                plan = self.plan_builder.build_warp_plan(action_config)
-                self.execute_plan(plan)
-            elif action_type == "system":
-                plan = self.plan_builder.build_system_plan(action_config)
-                self.execute_plan(plan)
-            elif action_type == "plugin":
-                plan = self.plan_builder.build_plugin_plan(action_config)
-                self.execute_plan(plan)
+            plan = self._build_plan_for_config(action_config)
+            if plan is None:
+                logger.error(f"Unknown dynamic action: {action_config.get('action')}")
+                return
+            self.handle_plan(plan)
         except BusinessError as e:
             logger.error(f"Failed to build plan for dynamic action: {e}")
             self.tts_engine.speak(str(e))
@@ -604,25 +703,71 @@ class ActionDispatcher:
         """Executes a tool call, synthesizes the response, and dispatches the resulting action or chat."""
         self.last_input_text = original_query
         tool_name = str(action_json.get("tool_name", ""))
-        params = action_json.get("parameters", {})
-        if not isinstance(params, dict):
-            params = {}
+        raw_params = action_json.get("parameters", {})
+        params = raw_params if isinstance(raw_params, dict) else {}
+
+        # Copy params without any untrusted 'authorized' key so replay JSON never persists auth.
+        replay_params = {k: v for k, v in params.items() if k != "authorized"}
+        exec_params = dict(replay_params)
 
         self._bind_tool_callbacks()
 
-        # Security check for destructive actions in tools (e.g. killing processes on ports)
+        # Security check for destructive/mutating actions in tools
         if tool_name == "dev_port" and DevPortTool.is_destructive_action(
-            params.get("action")
+            exec_params.get("action")
         ):
-            target_port = params.get("port")
+            target_port = exec_params.get("port")
             auth_config = {
+                "intent": f"kill_port_{target_port}",
                 "action": f"kill_port_{target_port}",
                 "risk_level": "dangerous",
                 "description": f"Finalizar processo ocupando a porta {target_port}",
             }
             if not self._check_authorization(auth_config):
                 return False
-            params["authorized"] = True
+            exec_params["authorized"] = True
+        elif (
+            tool_name == "git"
+            and str(exec_params.get("action", "")).strip().lower() == "commit"
+        ):
+            commit_msg = str(exec_params.get("message") or "").strip()
+            workspace = str(exec_params.get("workspace") or ".")
+            commit_plan = ExecutionPlan(
+                intent="git_commit",
+                explanation=(
+                    f"Executar git commit em '{workspace}' com mensagem '{commit_msg}'"
+                ),
+                steps=[
+                    ExecutionStep(
+                        type=StepType.TOOL,
+                        payload={
+                            "tool_name": "git",
+                            "parameters": dict(replay_params),
+                        },
+                        step_risk=RiskLevel.MEDIUM,
+                        description=f"Commitar alterações no Git: {commit_msg}",
+                    )
+                ],
+                global_risk=RiskLevel.MEDIUM,
+            )
+            if not self._confirm_dry_run(commit_plan):
+                logger.info("Git commit tool_call rejected by user.")
+                history_manager.log_execution(
+                    self.last_input_text,
+                    self.last_input_source,
+                    "git_commit",
+                    RiskLevel.MEDIUM.value,
+                    "denied",
+                    confidence=self.last_confidence,
+                    error_msg="User Refused",
+                    action_json=json.dumps(commit_plan.to_dict(), ensure_ascii=False),
+                )
+                state_manager.set_state(JarvisState.IDLE)
+                return False
+            state_manager.set_state(
+                JarvisState.EXECUTING, context={"intent": "git_commit"}
+            )
+            exec_params["authorized"] = True
 
         explanation = action_json.get("explanation", "Consultando ferramenta...")
         notif_cfg = (
@@ -640,7 +785,7 @@ class ActionDispatcher:
         if hasattr(self.tts_engine, "warmup_async"):
             self.tts_engine.warmup_async()
 
-        tool_result = tool_registry.execute_tool(tool_name, **params)
+        tool_result = tool_registry.execute_tool(tool_name, **exec_params)
 
         stream_callback = None
         if hasattr(self.tts_engine, "speak_stream_chunk"):
@@ -657,8 +802,7 @@ class ActionDispatcher:
 
         if synthesized.get("type") == "action":
             plan = ExecutionPlan.from_dict(synthesized)
-            self.handle_plan(plan)
-            return True
+            return bool(self.handle_plan(plan))
 
         already_streamed = bool(synthesized.pop("_streamed", False))
 
@@ -669,7 +813,7 @@ class ActionDispatcher:
             "explanation": explanation,
             "original_query": original_query,
             "tool_name": tool_name,
-            "parameters": params,
+            "parameters": replay_params,
             "message": synthesized.get("message", ""),
         }
         self._active_tool_replay = tool_replay_payload

@@ -198,3 +198,77 @@ def test_web_search_duckduckgo_non_dict_json_and_urlerror_fallback(mock_urlopen)
     assert result["success"] is True
     assert len(result["results"]) == 1
     assert result["results"][0]["title"] == "Fallback Site"
+
+
+def test_web_search_tavily_loads_key_from_keyring_when_not_in_env(
+    monkeypatch, tmp_path
+):
+    import os
+
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "core.infra.keyring_manager.KeyringManager.get_secret",
+        lambda service, key: "tvly-keyring-123" if key == "TAVILY_API_KEY" else None,
+    )
+    monkeypatch.setattr("core.tools.web_search_tool.get_app_root", lambda: tmp_path)
+
+    mock_response = MagicMock()
+    mock_response.read.return_value = json.dumps(
+        {
+            "results": [
+                {
+                    "title": "Tavily Keyring Result",
+                    "content": "Loaded from keyring",
+                    "url": "https://tavily.com",
+                }
+            ]
+        }
+    ).encode("utf-8")
+
+    with patch("urllib.request.urlopen") as mock_urlopen:
+        mock_urlopen.return_value.__enter__.return_value = mock_response
+        tool = WebSearchTool(provider="tavily")
+        result = tool.execute(query="python docs")
+
+    assert result["success"] is True
+    assert result["provider"] == "tavily"
+    assert result["results"][0]["title"] == "Tavily Keyring Result"
+    assert "TAVILY_API_KEY" not in os.environ
+
+
+def test_web_search_tavily_loads_key_from_dotenv_when_not_in_env_or_keyring(
+    monkeypatch, tmp_path
+):
+    import os
+
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "core.infra.keyring_manager.KeyringManager.get_secret",
+        lambda service, key: None,
+    )
+    (tmp_path / ".env").write_text("TAVILY_API_KEY=tvly-dotenv-456\n", encoding="utf-8")
+    monkeypatch.setattr("core.tools.web_search_tool.get_app_root", lambda: tmp_path)
+
+    mock_response = MagicMock()
+    mock_response.read.return_value = json.dumps(
+        {
+            "results": [
+                {
+                    "title": "Tavily Dotenv Result",
+                    "content": "Loaded from dotenv",
+                    "url": "https://tavily.com",
+                }
+            ]
+        }
+    ).encode("utf-8")
+
+    with patch("urllib.request.urlopen") as mock_urlopen:
+        mock_urlopen.return_value.__enter__.return_value = mock_response
+        tool = WebSearchTool(provider="tavily")
+        result = tool.execute(query="python docs")
+        req = mock_urlopen.call_args[0][0]
+        assert req.get_header("Authorization") == "Bearer tvly-dotenv-456"
+
+    assert result["success"] is True
+    assert result["provider"] == "tavily"
+    assert "TAVILY_API_KEY" not in os.environ

@@ -105,3 +105,80 @@ def test_project_tool_blocks_protected_files(tmp_path: Path):
     assert res_list["success"] is True
     assert ".env" not in res_list["tree"]
     assert "config.yaml" not in res_list["tree"]
+
+
+def test_project_tool_read_file_relative_path_uses_workspace_as_base(tmp_path: Path):
+    workspace = tmp_path / "my_project"
+    workspace.mkdir()
+    (workspace / "notes.py").write_text("x = 42", encoding="utf-8")
+
+    guard = PathGuard(allowed_workspaces=[str(workspace)])
+    tool = ProjectInspectTool(path_guard=guard)
+
+    result = tool.execute(
+        action="read_file", workspace=str(workspace), file_path="notes.py"
+    )
+    assert result["success"] is True
+    assert "x = 42" in result["content"]
+
+
+def test_project_tool_list_files_skips_symlinks_escaping_workspace(tmp_path: Path):
+    import pytest
+
+    workspace = tmp_path / "my_project"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text("s = 1", encoding="utf-8")
+    try:
+        (workspace / "link").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not permitted")
+
+    guard = PathGuard(allowed_workspaces=[str(workspace)])
+    tool = ProjectInspectTool(path_guard=guard)
+
+    result = tool.execute(action="list_files", workspace=str(workspace), max_depth=3)
+    assert result["success"] is True
+    assert "secret.py" not in result["tree"]
+
+
+def test_project_tool_list_files_skips_junctions_escaping_workspace(
+    tmp_path: Path, monkeypatch
+):
+    workspace = tmp_path / "my_project"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.py").write_text("s = 1", encoding="utf-8")
+
+    # Simulate an NTFS junction inside workspace pointing to outside
+    junction_dir = workspace / "junction_escape"
+    junction_dir.mkdir()
+    (junction_dir / "secret.py").write_text("s = 1", encoding="utf-8")
+
+    orig_is_junction = Path.is_junction
+
+    def fake_is_junction(self: Path) -> bool:
+        if self == junction_dir:
+            return True
+        return orig_is_junction(self)
+
+    monkeypatch.setattr(Path, "is_junction", fake_is_junction)
+
+    guard = PathGuard(allowed_workspaces=[str(workspace)])
+    # Ensure guard.is_safe_path returns False for the junction escaping workspace
+    orig_is_safe_path = guard.is_safe_path
+
+    def fake_is_safe_path(path: str | Path) -> bool:
+        if Path(path) == junction_dir:
+            return False
+        return orig_is_safe_path(path)
+
+    monkeypatch.setattr(guard, "is_safe_path", fake_is_safe_path)
+
+    tool = ProjectInspectTool(path_guard=guard)
+    result = tool.execute(action="list_files", workspace=str(workspace), max_depth=3)
+    assert result["success"] is True
+    assert "junction_escape" not in result["tree"]
+    assert "secret.py" not in result["tree"]

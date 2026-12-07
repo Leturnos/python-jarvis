@@ -3,17 +3,39 @@ import hashlib
 import os
 import re
 import shutil
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import yaml
 
+from core.execution.execution_plan import RiskLevel
 from core.infra.config import config, update_yaml_plugin_preset
 from core.infra.logger_config import logger
 from core.shared.paths import get_app_root, get_user_plugins_dir
 
 _UNRESOLVED_ENV_VAR_RE = re.compile(r"\$\{([A-Z0-9_]+)\}")
+_ENV_VAR_EXPAND_RE = re.compile(
+    r"\$\{([A-Za-z0-9_]+)\}|%([A-Za-z0-9_]+)%|\$([A-Za-z_][A-Za-z0-9_]*)"
+)
+_SECRET_ENV_SUFFIXES = ("_API_KEY", "_SECRET", "_TOKEN", "_PASSWORD")
+VALID_PLUGIN_ACTION_TYPES = frozenset(
+    {
+        "system_open",
+        "system_exec",
+        "keyboard_shortcut",
+        "wait",
+        "type_and_enter",
+        "open_app",
+        "command",
+        "hotkey",
+        "write",
+        "navigate",
+        "focus_window",
+    }
+)
+VALID_PLUGIN_RISK_LEVELS = frozenset(level.value for level in RiskLevel)
 _YAML_ID_FALLBACK_RE = re.compile(
     r'^\s*id\s*:\s*["\']?([A-Za-z0-9_-]+)["\']?', re.MULTILINE
 )
@@ -154,15 +176,19 @@ class PluginManager:
         self._builtin_plugins_meta: dict[str, dict[str, str]] = {}
         self.plugin_load_errors: list[dict[str, Any]] = []
         self._change_listeners: list[Callable[[], None]] = []
+        self._lock = threading.RLock()
         self.load_plugins()
 
     def register_change_listener(self, callback: Callable[[], None]) -> None:
         """Registers a callback function to be called when plugins are enabled or disabled."""
-        self._change_listeners.append(callback)
+        with self._lock:
+            self._change_listeners.append(callback)
 
     def _notify_listeners(self) -> None:
         """Notifies all registered listeners about plugin configuration changes."""
-        for cb in self._change_listeners:
+        with self._lock:
+            listeners = list(self._change_listeners)
+        for cb in listeners:
             try:
                 cb()
             except Exception as e:
@@ -176,55 +202,59 @@ class PluginManager:
         User-only plugins (not overriding a built-in preset ID) default to enabled
         unless explicitly listed under plugins.disabled_presets.
         """
-        plugins_cfg = config.get("plugins", {})
-        effective_source = source or self.available_plugins.get(plugin_id, {}).get(
-            "source", "builtin"
-        )
-        if effective_source == "user" and plugin_id not in self._builtin_plugin_ids:
-            disabled_presets = plugins_cfg.get("disabled_presets")
-            if isinstance(disabled_presets, list):
-                return plugin_id not in disabled_presets
-            return True
+        with self._lock:
+            plugins_cfg = config.get("plugins", {})
+            effective_source = source or self.available_plugins.get(plugin_id, {}).get(
+                "source", "builtin"
+            )
+            if effective_source == "user" and plugin_id not in self._builtin_plugin_ids:
+                disabled_presets = plugins_cfg.get("disabled_presets")
+                if isinstance(disabled_presets, list):
+                    return plugin_id not in disabled_presets
+                return True
 
-        if "enabled_presets" not in plugins_cfg:
-            return True
-        enabled_presets = plugins_cfg.get("enabled_presets")
-        if not isinstance(enabled_presets, list):
-            return True
-        return plugin_id in enabled_presets
+            if "enabled_presets" not in plugins_cfg:
+                return True
+            enabled_presets = plugins_cfg.get("enabled_presets")
+            if not isinstance(enabled_presets, list):
+                return True
+            return plugin_id in enabled_presets
 
     def set_plugin_enabled(self, plugin_id: str, enabled: bool) -> None:
         """Enables or disables a plugin preset, persists changes, and reloads active intents."""
-        plugins_cfg = config.setdefault("plugins", {})
-        is_user_only = (
-            self.available_plugins.get(plugin_id, {}).get("source") == "user"
-            and plugin_id not in self._builtin_plugin_ids
-        )
-
-        if is_user_only:
-            update_yaml_plugin_preset(plugin_id, enabled, list_key="disabled_presets")
-            raw_disabled = plugins_cfg.get("disabled_presets")
-            disabled_list: list[str] = (
-                raw_disabled if isinstance(raw_disabled, list) else []
+        with self._lock:
+            plugins_cfg = config.setdefault("plugins", {})
+            is_user_only = (
+                self.available_plugins.get(plugin_id, {}).get("source") == "user"
+                and plugin_id not in self._builtin_plugin_ids
             )
-            plugins_cfg["disabled_presets"] = disabled_list
-            if not enabled and plugin_id not in disabled_list:
-                disabled_list.append(plugin_id)
-            elif enabled and plugin_id in disabled_list:
-                disabled_list.remove(plugin_id)
-        else:
-            update_yaml_plugin_preset(plugin_id, enabled)
-            raw_enabled = plugins_cfg.get("enabled_presets")
-            enabled_list: list[str] = (
-                raw_enabled if isinstance(raw_enabled, list) else []
-            )
-            plugins_cfg["enabled_presets"] = enabled_list
-            if enabled and plugin_id not in enabled_list:
-                enabled_list.append(plugin_id)
-            elif not enabled and plugin_id in enabled_list:
-                enabled_list.remove(plugin_id)
 
-        self.load_plugins()
+            if is_user_only:
+                update_yaml_plugin_preset(
+                    plugin_id, enabled, list_key="disabled_presets"
+                )
+                raw_disabled = plugins_cfg.get("disabled_presets")
+                disabled_list: list[str] = (
+                    raw_disabled if isinstance(raw_disabled, list) else []
+                )
+                plugins_cfg["disabled_presets"] = disabled_list
+                if not enabled and plugin_id not in disabled_list:
+                    disabled_list.append(plugin_id)
+                elif enabled and plugin_id in disabled_list:
+                    disabled_list.remove(plugin_id)
+            else:
+                update_yaml_plugin_preset(plugin_id, enabled)
+                raw_enabled = plugins_cfg.get("enabled_presets")
+                enabled_list: list[str] = (
+                    raw_enabled if isinstance(raw_enabled, list) else []
+                )
+                plugins_cfg["enabled_presets"] = enabled_list
+                if enabled and plugin_id not in enabled_list:
+                    enabled_list.append(plugin_id)
+                elif not enabled and plugin_id in enabled_list:
+                    enabled_list.remove(plugin_id)
+
+            self.load_plugins()
         self._notify_listeners()
         logger.info(
             f"Plugin preset '{plugin_id}' set to {'enabled' if enabled else 'disabled'}."
@@ -232,18 +262,31 @@ class PluginManager:
 
     def get_available_plugins(self) -> list[dict[str, Any]]:
         """Returns a list of all discovered plugins with metadata and enabled status."""
-        return list(self.available_plugins.values())
+        with self._lock:
+            return [dict(meta) for meta in self.available_plugins.values()]
 
     def _expand_vars(self, data: Any) -> Any:
-        """Recursively expand environment variables in a dictionary or list."""
+        """Recursively expand non-secret, non-empty environment variables in data."""
         if isinstance(data, dict):
             return {k: self._expand_vars(v) for k, v in data.items()}
-        elif isinstance(data, list):
+        if isinstance(data, list):
             return [self._expand_vars(i) for i in data]
-        elif isinstance(data, str):
-            return os.path.expandvars(data)
-        else:
-            return data
+        if isinstance(data, str):
+
+            def _replace(match: re.Match[str]) -> str:
+                var_name = match.group(1) or match.group(2) or match.group(3)
+                if var_name.upper().endswith(_SECRET_ENV_SUFFIXES):
+                    logger.warning(
+                        f"Refusing to expand secret environment variable '{var_name}' in plugin."
+                    )
+                    return match.group(0)
+                val = os.environ.get(var_name)
+                if val is None or not val.strip():
+                    return match.group(0)
+                return val
+
+            return _ENV_VAR_EXPAND_RE.sub(_replace, data)
+        return data
 
     def _resolve_actions(
         self,
@@ -251,18 +294,19 @@ class PluginManager:
         shared_actions: dict[str, Any],
         plugin_name: str,
     ) -> list[dict[str, Any]]:
-        """Resolves 'include' actions by replacing them with shared actions."""
+        """Resolves 'include' actions and validates all action types."""
         resolved: list[dict[str, Any]] = []
         for action in actions:
             if not isinstance(action, dict):
                 raise ValueError(
                     f"Plugin '{plugin_name}': Each action must be a YAML mapping."
                 )
-            action_type = action.get("type")
-            if not isinstance(action_type, str) or not action_type.strip():
+            raw_type = action.get("type")
+            if not isinstance(raw_type, str) or not raw_type.strip():
                 raise ValueError(
                     f"Plugin '{plugin_name}': Every action must define a non-empty 'type'."
                 )
+            action_type = raw_type.strip()
             if action_type == "include":
                 ref_name = action.get("name")
                 if not isinstance(ref_name, str) or ref_name not in shared_actions:
@@ -283,7 +327,16 @@ class PluginManager:
                         raise ValueError(
                             f"Plugin '{plugin_name}': Invalid action inside shared action '{ref_name}'."
                         )
+                    sub_type = sub_action["type"].strip()
+                    if sub_type not in VALID_PLUGIN_ACTION_TYPES:
+                        raise ValueError(
+                            f"Plugin '{plugin_name}': Unknown action type '{sub_type}' in shared action '{ref_name}'."
+                        )
                     resolved.append(sub_action)
+            elif action_type not in VALID_PLUGIN_ACTION_TYPES:
+                raise ValueError(
+                    f"Plugin '{plugin_name}': Unknown action type '{action_type}'."
+                )
             else:
                 resolved.append(action)
         return resolved
@@ -310,147 +363,164 @@ class PluginManager:
         """Copies a built-in plugin YAML to the user plugins directory for editing,
         or returns the existing user plugin path without overwriting user edits.
         """
-        if plugin_id not in self.available_plugins:
-            raise KeyError(f"Plugin '{plugin_id}' not found.")
+        should_notify = False
+        with self._lock:
+            if plugin_id not in self.available_plugins:
+                raise KeyError(f"Plugin '{plugin_id}' not found.")
 
-        plugin_meta = self.available_plugins[plugin_id]
+            plugin_meta = self.available_plugins[plugin_id]
 
-        # If a broken user override exists for this built-in plugin, open it for fixing
-        override_error_file = plugin_meta.get("override_error_file")
-        if override_error_file:
-            broken_path = Path(override_error_file).resolve()
-            if broken_path.exists():
-                return broken_path
+            # If a broken user override exists for this built-in plugin, open it for fixing
+            override_error_file = plugin_meta.get("override_error_file")
+            if override_error_file:
+                broken_path = Path(override_error_file).resolve()
+                if broken_path.exists():
+                    return broken_path
 
-        source_file = Path(plugin_meta["file_path"]).resolve()
+            source_file = Path(plugin_meta["file_path"]).resolve()
 
-        if plugin_meta.get("source") == "user":
-            if not source_file.exists():
-                raise FileNotFoundError(f"User plugin file not found: {source_file}")
-            return source_file
+            if plugin_meta.get("source") == "user":
+                if not source_file.exists():
+                    raise FileNotFoundError(
+                        f"User plugin file not found: {source_file}"
+                    )
+                return source_file
 
-        if not self.user_plugins_dir:
-            raise ValueError("User plugins directory is not configured.")
+            if not self.user_plugins_dir:
+                raise ValueError("User plugins directory is not configured.")
 
-        user_dir = Path(self.user_plugins_dir).resolve()
-        if user_dir == Path(self.plugins_dir).resolve():
-            raise ValueError(
-                "User plugins directory must be distinct from built-in plugins directory."
-            )
+            user_dir = Path(self.user_plugins_dir).resolve()
+            if user_dir == Path(self.plugins_dir).resolve():
+                raise ValueError(
+                    "User plugins directory must be distinct from built-in plugins directory."
+                )
 
-        user_dir.mkdir(parents=True, exist_ok=True)
-        filename = source_file.name
-        if not filename or filename in {".", ".."}:
-            raise ValueError(f"Invalid source plugin filename: {source_file}")
+            user_dir.mkdir(parents=True, exist_ok=True)
+            filename = source_file.name
+            if not filename or filename in {".", ".."}:
+                raise ValueError(f"Invalid source plugin filename: {source_file}")
 
-        target_path = (user_dir / filename).resolve()
-        if target_path.parent != user_dir:
-            raise ValueError(
-                f"Resolved target path escapes user plugins directory: {target_path}"
-            )
-
-        owned_by_other = any(
-            other_id != plugin_id
-            and Path(other_meta["file_path"]).resolve() == target_path
-            for other_id, other_meta in self.available_plugins.items()
-        )
-        if target_path.exists() and owned_by_other:
-            safe_id = re.sub(r"[^A-Za-z0-9_-]", "_", plugin_id).strip("_") or "plugin"
-            suffix = source_file.suffix or ".yaml"
-            target_path = (user_dir / f"{safe_id}_custom{suffix}").resolve()
+            target_path = (user_dir / filename).resolve()
             if target_path.parent != user_dir:
                 raise ValueError(
                     f"Resolved target path escapes user plugins directory: {target_path}"
                 )
 
-        if not target_path.exists():
-            if not source_file.exists():
-                raise FileNotFoundError(f"Source plugin file not found: {source_file}")
-            shutil.copy2(source_file, target_path)
-            logger.info(
-                f"Copied built-in plugin '{plugin_id}' to user plugins directory: {target_path}"
+            owned_by_other = any(
+                other_id != plugin_id
+                and Path(other_meta["file_path"]).resolve() == target_path
+                for other_id, other_meta in self.available_plugins.items()
             )
+            if target_path.exists() and owned_by_other:
+                safe_id = (
+                    re.sub(r"[^A-Za-z0-9_-]", "_", plugin_id).strip("_") or "plugin"
+                )
+                suffix = source_file.suffix or ".yaml"
+                target_path = (user_dir / f"{safe_id}_custom{suffix}").resolve()
+                if target_path.parent != user_dir:
+                    raise ValueError(
+                        f"Resolved target path escapes user plugins directory: {target_path}"
+                    )
 
-        try:
-            ensure_user_plugins_readme(user_dir)
-        except OSError as e:
-            logger.warning(f"Could not create user plugins readme: {e}")
+            if not target_path.exists():
+                if not source_file.exists():
+                    raise FileNotFoundError(
+                        f"Source plugin file not found: {source_file}"
+                    )
+                shutil.copy2(source_file, target_path)
+                logger.info(
+                    f"Copied built-in plugin '{plugin_id}' to user plugins directory: {target_path}"
+                )
 
-        self.load_plugins()
-        self._notify_listeners()
+            try:
+                ensure_user_plugins_readme(user_dir)
+            except OSError as e:
+                logger.warning(f"Could not create user plugins readme: {e}")
+
+            self.load_plugins()
+            should_notify = True
+
+        if should_notify:
+            self._notify_listeners()
         return target_path
 
     def restore_default_plugin(self, plugin_id: str) -> bool:
         """Removes the user's custom override for a built-in plugin and reloads defaults."""
-        if plugin_id not in self.available_plugins:
-            raise KeyError(f"Plugin '{plugin_id}' not found.")
-        if plugin_id not in self._builtin_plugin_ids:
-            raise ValueError(
-                f"Plugin '{plugin_id}' has no built-in default to restore."
-            )
-        if not self.user_plugins_dir:
-            raise ValueError("User plugins directory is not configured.")
-
-        user_dir = Path(self.user_plugins_dir).resolve()
-        plugin_meta = self.available_plugins[plugin_id]
-
-        candidate_paths: list[Path] = []
-        if plugin_meta.get("source") == "user" and plugin_meta.get("file_path"):
-            candidate_paths.append(Path(plugin_meta["file_path"]).resolve())
-        if plugin_meta.get("override_error_file"):
-            candidate_paths.append(Path(plugin_meta["override_error_file"]).resolve())
-
         removed = False
-        seen: set[Path] = set()
-        for candidate in candidate_paths:
-            if candidate in seen:
-                continue
-            seen.add(candidate)
-            if candidate.parent != user_dir:
+        with self._lock:
+            if plugin_id not in self.available_plugins:
+                raise KeyError(f"Plugin '{plugin_id}' not found.")
+            if plugin_id not in self._builtin_plugin_ids:
                 raise ValueError(
-                    f"Refusing to remove file outside user plugins directory: {candidate}"
+                    f"Plugin '{plugin_id}' has no built-in default to restore."
                 )
-            if candidate.exists():
-                candidate.unlink()
-                removed = True
-                logger.info(
-                    f"Removed custom override for built-in plugin '{plugin_id}': {candidate}"
+            if not self.user_plugins_dir:
+                raise ValueError("User plugins directory is not configured.")
+
+            user_dir = Path(self.user_plugins_dir).resolve()
+            plugin_meta = self.available_plugins[plugin_id]
+
+            candidate_paths: list[Path] = []
+            if plugin_meta.get("source") == "user" and plugin_meta.get("file_path"):
+                candidate_paths.append(Path(plugin_meta["file_path"]).resolve())
+            if plugin_meta.get("override_error_file"):
+                candidate_paths.append(
+                    Path(plugin_meta["override_error_file"]).resolve()
                 )
+
+            seen: set[Path] = set()
+            for candidate in candidate_paths:
+                if candidate in seen:
+                    continue
+                seen.add(candidate)
+                if candidate.parent != user_dir:
+                    raise ValueError(
+                        f"Refusing to remove file outside user plugins directory: {candidate}"
+                    )
+                if candidate.exists():
+                    candidate.unlink()
+                    removed = True
+                    logger.info(
+                        f"Removed custom override for built-in plugin '{plugin_id}': {candidate}"
+                    )
+
+            if removed:
+                self.load_plugins()
 
         if removed:
-            self.load_plugins()
             self._notify_listeners()
         return removed
 
     def load_plugins(self) -> None:
         """Loads all YAML/JSON plugin files from built-in and user plugin directories."""
-        self.intents.clear()
-        self.available_plugins.clear()
-        self._builtin_plugin_ids.clear()
-        self._builtin_plugins_meta.clear()
-        self.plugin_load_errors.clear()
+        with self._lock:
+            self.intents.clear()
+            self.available_plugins.clear()
+            self._builtin_plugin_ids.clear()
+            self._builtin_plugins_meta.clear()
+            self.plugin_load_errors.clear()
 
-        self._load_plugins_from_dir(
-            self.plugins_dir, source="builtin", create_if_missing=True
-        )
+            self._load_plugins_from_dir(
+                self.plugins_dir, source="builtin", create_if_missing=True
+            )
 
-        if self.user_plugins_dir:
-            try:
-                same_dir = (
-                    Path(self.user_plugins_dir).resolve()
-                    == Path(self.plugins_dir).resolve()
-                )
-            except OSError:
-                same_dir = self.user_plugins_dir == self.plugins_dir
-            if not same_dir:
-                self._seed_user_plugins_readme_if_empty(self.user_plugins_dir)
-                self._load_plugins_from_dir(
-                    self.user_plugins_dir, source="user", create_if_missing=False
-                )
+            if self.user_plugins_dir:
+                try:
+                    same_dir = (
+                        Path(self.user_plugins_dir).resolve()
+                        == Path(self.plugins_dir).resolve()
+                    )
+                except OSError:
+                    same_dir = self.user_plugins_dir == self.plugins_dir
+                if not same_dir:
+                    self._seed_user_plugins_readme_if_empty(self.user_plugins_dir)
+                    self._load_plugins_from_dir(
+                        self.user_plugins_dir, source="user", create_if_missing=False
+                    )
 
-        logger.info(
-            f"PluginManager initialization complete. Loaded {len(self.intents)} intents total from {len(self.available_plugins)} plugins."
-        )
+            logger.info(
+                f"PluginManager initialization complete. Loaded {len(self.intents)} intents total from {len(self.available_plugins)} plugins."
+            )
 
     def _load_plugins_from_dir(
         self,
@@ -537,6 +607,21 @@ class PluginManager:
                         raise ValueError(
                             f"Campo 'phrases' do comando '{intent}' deve ser uma lista de textos."
                         )
+                    if "risk_level" in cmd:
+                        raw_risk = cmd["risk_level"]
+                        if not isinstance(raw_risk, str):
+                            raise ValueError(
+                                f"Campo 'risk_level' do comando '{intent}' deve ser texto."
+                            )
+                        norm_risk = raw_risk.strip().lower()
+                        if norm_risk not in VALID_PLUGIN_RISK_LEVELS:
+                            raise ValueError(
+                                f"Campo 'risk_level' inválido no comando '{intent}': '{raw_risk}'."
+                            )
+                    else:
+                        norm_risk = "safe"
+                    cmd["risk_level"] = norm_risk
+
                     raw_actions = cmd.get("actions")
                     if not isinstance(raw_actions, list) or not raw_actions:
                         raise ValueError(
@@ -688,26 +773,30 @@ class PluginManager:
 
     def get_intents(self) -> list[dict[str, Any]]:
         """Returns a list of all loaded active intent names, descriptions and phrases."""
-        return [
-            {
-                "intent": k,
-                "description": v["description"],
-                "phrases": v.get("phrases", []),
-                "risk_level": v["risk_level"],
-                "plugin_name": v.get("plugin_name", ""),
-                "plugin_id": v.get("plugin_id", ""),
-                "category": self.available_plugins.get(v.get("plugin_id", ""), {}).get(
-                    "category", "Geral"
-                ),
-            }
-            for k, v in self.intents.items()
-        ]
+        with self._lock:
+            return [
+                {
+                    "intent": k,
+                    "description": v["description"],
+                    "phrases": v.get("phrases", []),
+                    "risk_level": v["risk_level"],
+                    "plugin_name": v.get("plugin_name", ""),
+                    "plugin_id": v.get("plugin_id", ""),
+                    "category": self.available_plugins.get(
+                        v.get("plugin_id", ""), {}
+                    ).get("category", "Geral"),
+                }
+                for k, v in self.intents.items()
+            ]
 
     def get_actions_for_intent(self, intent_name: str) -> list[dict[str, Any]] | None:
         """Returns the list of actions for a specific active intent."""
-        if intent_name in self.intents:
-            return cast(list[dict[str, Any]], self.intents[intent_name]["actions"])
-        return None
+        with self._lock:
+            if intent_name in self.intents:
+                return list(
+                    cast(list[dict[str, Any]], self.intents[intent_name]["actions"])
+                )
+            return None
 
 
 # Singleton instance

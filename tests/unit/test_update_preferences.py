@@ -1,3 +1,8 @@
+import os
+import threading
+from pathlib import Path
+from unittest.mock import patch
+
 from core.infra.update_preferences import UpdatePreferenceManager
 
 
@@ -92,3 +97,67 @@ def test_corrupt_json_recovery(tmp_path):
     assert mgr.last_check_timestamp == 0.0
     assert mgr.dismissed_version is None
     assert mgr.can_check_on_boot() is True
+
+
+def test_instances_for_same_path_share_module_lock(tmp_path):
+    state_file = tmp_path / "updates_state.json"
+    mgr1 = UpdatePreferenceManager(state_file=state_file)
+    mgr2 = UpdatePreferenceManager(state_file=state_file)
+    assert mgr1._lock is mgr2._lock
+
+
+def test_save_uses_pid_tid_unique_tmp_file_and_cleans_up(tmp_path):
+    state_file = tmp_path / "updates_state.json"
+    mgr = UpdatePreferenceManager(state_file=state_file)
+    seen_sources: list[Path] = []
+    orig_replace = Path.replace
+
+    def _spy_replace(self_path: Path, target: Path) -> Path:
+        seen_sources.append(self_path)
+        return orig_replace(self_path, target)
+
+    with patch.object(Path, "replace", _spy_replace):
+        mgr.record_check(timestamp=555.0)
+
+    expected_name = f"updates_state.json.{os.getpid()}.{threading.get_ident()}.tmp"
+    assert len(seen_sources) == 1
+    assert seen_sources[0].name == expected_name
+    assert not seen_sources[0].exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_concurrent_instances_preserve_all_updates(tmp_path):
+    state_file = tmp_path / "updates_state.json"
+    errors: list[Exception] = []
+
+    def _check_worker() -> None:
+        try:
+            for i in range(15):
+                UpdatePreferenceManager(state_file=state_file).record_check(
+                    timestamp=1000.0 + i
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    def _notify_worker() -> None:
+        try:
+            for i in range(15):
+                UpdatePreferenceManager(state_file=state_file).record_notification(
+                    f"v1.0.{i}", timestamp=2000.0 + i
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_check_worker)
+    t2 = threading.Thread(target=_notify_worker)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert errors == []
+    final_mgr = UpdatePreferenceManager(state_file=state_file)
+    assert final_mgr.last_check_timestamp == 1014.0
+    assert final_mgr.last_notified_version == "v1.0.14"
+    assert final_mgr.last_notified_timestamp == 2014.0
+    assert list(tmp_path.glob("*.tmp")) == []

@@ -30,6 +30,18 @@ from core.shared.utils import get_resources_dir
 from core.ui.screen_position import reposition_on_screen
 
 
+def _get_dry_run_timeout_seconds() -> int:
+    """Returns sanitized dry_run.timeout_seconds from config (default 15)."""
+    dry_run_cfg = config.get("dry_run", {})
+    raw = (
+        dry_run_cfg.get("timeout_seconds", 15) if isinstance(dry_run_cfg, dict) else 15
+    )
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 15
+
+
 class SecurityDialogWidget(QDialog):
     """Frameless floating card for Security Authorization with entry/exit animations
     and configurable screen position. Does not steal keyboard focus.
@@ -117,6 +129,7 @@ class SecurityDialogWidget(QDialog):
 
         # 3. Monospace Command / Action Block
         self.cmd_box = QLabel(self.action_desc, self.card_frame)
+        self.cmd_box.setTextFormat(Qt.TextFormat.PlainText)
         self.cmd_box.setWordWrap(True)
         self.cmd_box.setStyleSheet(
             """
@@ -277,6 +290,9 @@ class SecurityDialogWidget(QDialog):
         if secs != self.remaining_seconds:
             self.remaining_seconds = secs
             self.badge_label.setText(f"● Risco Elevado • {self.remaining_seconds}s")
+        if self._tick_count == 0:
+            self._countdown_timer.stop()
+            self.reject()
 
     def reposition_to_configured_spot(self) -> QPoint:
         pos_key = config.get("ui", {}).get("confirmation_position", "top_center")
@@ -340,14 +356,18 @@ class SecurityDialogWidget(QDialog):
         self._exit_opacity_anim.start()
 
     def accept(self) -> None:
-        if self.isVisible() and not self._closing_animated:
+        if self._closing_animated:
+            return
+        if self.isVisible():
             self.animate_and_finish(True)
         else:
             self._countdown_timer.stop()
             super().accept()
 
     def reject(self) -> None:
-        if self.isVisible() and not self._closing_animated:
+        if self._closing_animated:
+            return
+        if self.isVisible():
             self.animate_and_finish(False)
         else:
             self._countdown_timer.stop()
@@ -369,24 +389,34 @@ class SecurityDialogManager(QObject):
         self.active_dialog: SecurityDialogWidget | None = None
         self._current_result_box: dict[str, Any] | None = None
         self._current_done_event: Event | None = None
+        self._auth_lock = threading.Lock()
 
     def _on_show_dialog(
         self, action_desc: str, result_box: dict[str, Any], done_event: Event
     ) -> None:
         logger.info(f"Showing PySide6 security dialog on GUI thread for: {action_desc}")
+        if self.active_dialog is not None:
+            stale_dialog = self.active_dialog
+            self.active_dialog = None
+            if stale_dialog._exit_opacity_anim is not None:
+                stale_dialog._exit_opacity_anim.stop()
+            stale_dialog.done(int(QDialog.DialogCode.Rejected))
+
         self._current_result_box = result_box
         self._current_done_event = done_event
 
-        timeout_sec = int(config.get("dry_run", {}).get("timeout_seconds", 15))
+        timeout_sec = _get_dry_run_timeout_seconds()
         dialog = SecurityDialogWidget(action_desc, timeout_seconds=timeout_sec)
         self.active_dialog = dialog
 
         def on_finished(result_code: int) -> None:
             is_accepted = result_code == QDialog.DialogCode.Accepted
             result_box["result"] = is_accepted
-            self.active_dialog = None
-            self._current_result_box = None
-            self._current_done_event = None
+            if self.active_dialog is dialog:
+                self.active_dialog = None
+                self._current_result_box = None
+                self._current_done_event = None
+            dialog.deleteLater()
             # Only unblock waiting thread AFTER the result is recorded
             done_event.set()
 
@@ -419,8 +449,8 @@ class SecurityDialogManager(QObject):
         else:
             self.reject_requested.emit()
 
-    def ask_authorization(self, action_desc: str, timeout: float = 45.0) -> bool:
-        """Requests authorization in a thread-safe manner."""
+    def ask_authorization(self, action_desc: str, timeout: float | None = None) -> bool:
+        """Requests authorization in a thread-safe, serialized manner."""
         app = QApplication.instance()
         if app is None:
             logger.warning(
@@ -429,24 +459,38 @@ class SecurityDialogManager(QObject):
             return False
 
         if threading.current_thread() is threading.main_thread():
-            dialog = SecurityDialogWidget(action_desc)
-            self.active_dialog = dialog
+            while not self._auth_lock.acquire(timeout=0.02):
+                QCoreApplication.processEvents()
             try:
-                res = dialog.exec()
-                return res == QDialog.DialogCode.Accepted
+                timeout_sec = _get_dry_run_timeout_seconds()
+                dialog = SecurityDialogWidget(action_desc, timeout_seconds=timeout_sec)
+                self.active_dialog = dialog
+                try:
+                    res = dialog.exec()
+                    return res == QDialog.DialogCode.Accepted
+                finally:
+                    if self.active_dialog is dialog:
+                        self.active_dialog = None
+                    dialog.deleteLater()
             finally:
-                self.active_dialog = None
+                self._auth_lock.release()
 
-        result_box = {"result": False}
-        done_event = Event()
-        self.show_requested.emit(action_desc, result_box, done_event)
-        signaled = done_event.wait(timeout=timeout)
-        if not signaled:
-            logger.warning(f"Security authorization timed out for: {action_desc}")
-            self.reject()
-            return False
+        with self._auth_lock:
+            wait_timeout = (
+                float(_get_dry_run_timeout_seconds()) + 2.0
+                if timeout is None
+                else float(timeout)
+            )
+            result_box = {"result": False}
+            done_event = Event()
+            self.show_requested.emit(action_desc, result_box, done_event)
+            signaled = done_event.wait(timeout=wait_timeout)
+            if not signaled:
+                logger.warning(f"Security authorization timed out for: {action_desc}")
+                self.reject()
+                return False
 
-        return result_box.get("result", False)
+            return bool(result_box.get("result", False))
 
 
 _security_dialog_manager: SecurityDialogManager | None = None
@@ -479,7 +523,7 @@ class SecurityDialog:
         self.user_result = False
         self.confirmed_event = Event()
 
-    def ask(self, timeout: float = 45.0) -> bool:
+    def ask(self, timeout: float | None = None) -> bool:
         """Requests user confirmation.
 
         On the main GUI thread, executes SecurityDialogWidget directly (supporting mocks).
@@ -489,17 +533,22 @@ class SecurityDialog:
         if app is None or threading.current_thread() is threading.main_thread():
             if app is None:
                 self._app: QCoreApplication | None = QApplication([])
+            widget: SecurityDialogWidget | None = None
             try:
                 logger.info(
                     f"Showing PySide6 security dialog for action: {self.action_desc}"
                 )
-                widget = SecurityDialogWidget(self.action_desc)
+                widget = SecurityDialogWidget(
+                    self.action_desc, timeout_seconds=_get_dry_run_timeout_seconds()
+                )
                 res = widget.exec()
                 self.user_result = res == QDialog.DialogCode.Accepted
             except Exception as e:
                 logger.error(f"Error in SecurityDialogWidget: {e}")
                 self.user_result = False
             finally:
+                if widget is not None:
+                    widget.deleteLater()
                 self.confirmed_event.set()
             return self.user_result
 
