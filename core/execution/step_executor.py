@@ -144,6 +144,19 @@ class StepExecutor:
             if step.type == StepType.COMMAND:
                 cmd = str(step.payload.get("command", ""))
                 try:
+                    cmd_timeout = float(
+                        self.config.get("timeouts", {}).get("command_timeout", 30.0)
+                    )
+                    run_kwargs: dict[str, Any] = {
+                        "shell": False,
+                        "check": True,
+                        "timeout": cmd_timeout,
+                        "stdin": subprocess.DEVNULL,
+                        "capture_output": True,
+                    }
+                    if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                        run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
                     is_cmd = self.config.get("integrations", {}).get("use_cmd", False)
                     if is_cmd:
                         dangerous_chars = [
@@ -167,7 +180,7 @@ class StepExecutor:
                             )
                             return False
 
-                        subprocess.run(["cmd", "/c", cmd], shell=False, check=True)
+                        subprocess.run(["cmd", "/c", cmd], **run_kwargs)
                     else:
                         cmd_args = shlex.split(cmd, posix=False)
                         cmd_args = [
@@ -181,13 +194,41 @@ class StepExecutor:
                             for arg in cmd_args
                         ]
                         if cmd_args:
-                            subprocess.run(cmd_args, shell=False, check=True)
+                            exe_stem = (
+                                cmd_args[0]
+                                .replace("/", "\\")
+                                .rsplit("\\", 1)[-1]
+                                .lower()
+                                .removesuffix(".exe")
+                            )
+                            nested_meta = (
+                                ";",
+                                "&",
+                                "|",
+                                "`",
+                                "$",
+                                "<",
+                                ">",
+                                "\n",
+                                "\r",
+                            )
+                            if exe_stem in ("cmd", "powershell", "pwsh") and any(
+                                ch in cmd for ch in nested_meta
+                            ):
+                                logger.error(
+                                    "Interpretador de shell aninhado bloqueado por conter metacaracteres."
+                                )
+                                return False
+                            subprocess.run(cmd_args, **run_kwargs)
                         else:
                             logger.error(
                                 f"Command execution failed: shlex parsed empty args from {cmd}"
                             )
                             return False
                     return True
+                except subprocess.TimeoutExpired:
+                    logger.error(f"Command timed out: {cmd}")
+                    return False
                 except FileNotFoundError as e:
                     logger.error(f"Command executable not found: {e}")
                     if self.tts_engine:
@@ -226,9 +267,9 @@ class StepExecutor:
 
                     return True
                 except Exception as e:
-                    logger.warning(f"App launch partial failure for '{target}': {e}")
+                    logger.warning(f"App launch failed for '{target}': {e}")
                     notify_partial_failure(target, str(e))
-                    return True
+                    return False
             elif step.type == StepType.WRITE:
                 text_val = step.payload.get("text")
                 text_str = str(text_val) if text_val is not None else ""

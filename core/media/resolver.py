@@ -1,3 +1,4 @@
+from core.execution.execution_plan import ExecutionStep, StepType
 from core.media.models import (
     AutoplayStrategy,
     MediaAction,
@@ -16,6 +17,17 @@ class MediaResolver:
         if intent.action == MediaAction.PLAY_QUERY:
             return self.spotify.resolve(intent)
 
-        # Simple commands go directly to OS
-        OSMediaController.send_command(intent.action)
-        return ResolvedMediaPlan(steps=[], strategy=AutoplayStrategy.NONE)
+        # Return executable media-key step so handle_plan/dry-run/history track it
+        key = OSMediaController.MAP.get(intent.action)
+        steps = (
+            [
+                ExecutionStep(
+                    type=StepType.HOTKEY,
+                    payload={"keys": [key]},
+                    description=f"Enviar tecla de mídia {key}",
+                )
+            ]
+            if key
+            else []
+        )
+        return ResolvedMediaPlan(steps=steps, strategy=AutoplayStrategy.NONE)

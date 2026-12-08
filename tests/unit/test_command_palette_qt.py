@@ -162,3 +162,76 @@ def test_command_palette_deactivate_behavior():
         dialog.eventFilter(dialog, deactivate_event)
         mock_hide.assert_called_once()
         assert dialog._is_active is False
+
+
+def test_command_palette_does_not_clobber_sleeping_state() -> None:
+    from core.runtime.state import JarvisState, state_manager
+
+    original = state_manager.get_state()
+    try:
+        state_manager.set_state(JarvisState.IDLE)
+        disp = MagicMock()
+        disp.dispatch.side_effect = lambda _t: state_manager.set_state(
+            JarvisState.SLEEPING
+        )
+        palette = QtCommandPalette(disp)
+
+        original_thread = threading.Thread
+        threads: list[threading.Thread] = []
+
+        def capturing(*args, **kwargs):
+            t = original_thread(*args, **kwargs)
+            threads.append(t)
+            return t
+
+        with patch("threading.Thread", side_effect=capturing):
+            palette._run_command_action(
+                {"action_type": "history", "command_text": "dormir"}
+            )
+        for t in threads:
+            t.join(timeout=2.0)
+
+        assert state_manager.get_state() == JarvisState.SLEEPING
+    finally:
+        state_manager.set_state(original)
+
+
+def test_command_palette_plugin_populates_input_context_and_couninitializes() -> None:
+    from core.runtime.state import JarvisState, state_manager
+
+    original = state_manager.get_state()
+    try:
+        state_manager.set_state(JarvisState.IDLE)
+        disp = MagicMock()
+        palette = QtCommandPalette(disp)
+        original_thread = threading.Thread
+        threads: list[threading.Thread] = []
+
+        def capturing(*args, **kwargs):
+            t = original_thread(*args, **kwargs)
+            threads.append(t)
+            return t
+
+        with (
+            patch("threading.Thread", side_effect=capturing),
+            patch("pythoncom.CoInitialize"),
+            patch("pythoncom.CoUninitialize") as mock_couninit,
+        ):
+            palette._run_command_action(
+                {
+                    "action_type": "plugin",
+                    "intent": "abrir_calc",
+                    "risk_level": "safe",
+                    "label": "Abrir Calculadora",
+                }
+            )
+            for t in threads:
+                t.join(timeout=2.0)
+
+        assert disp.last_input_source == "command_palette"
+        assert disp.last_input_text == "Abrir Calculadora"
+        payload = disp.handle_dynamic.call_args[0][0]
+        assert payload["description"] == "Abrir Calculadora"
+        mock_couninit.assert_called_once()
+    finally:
+        state_manager.set_state(original)

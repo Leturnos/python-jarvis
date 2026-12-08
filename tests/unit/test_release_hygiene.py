@@ -63,11 +63,17 @@ def test_docs_exist_and_avoid_stale_keys():
     assert "1.0.0" in changelog
 
     readme = (ROOT / "README.md").read_text("utf-8")
-    assert "Exibir Painel" in readme
+    assert "Jarvis-windows-x64.zip" in readme
+    assert "Painel do Jarvis" in readme
     assert "Mostrar Painel" not in readme
-    assert "tools.weather.default_city" in readme
     assert "(`location`)" not in readme
-    assert "(`ai`)" in readme
+    assert "playlists.json" in readme
+    assert "portable.flag" in readme
+
+    cfg = yaml.safe_load((ROOT / "config.yaml").read_text("utf-8"))
+    assert "default_city" in cfg["tools"]["weather"]
+    assert "location" not in cfg
+    assert "ai" in cfg
 
     root_agents = (ROOT / "AGENTS.md").read_text("utf-8")
     assert "tools/" in root_agents

@@ -443,13 +443,17 @@ class QtCommandPalette(QObject):
                 elif selected_cmd["action_type"] == "plugin":
                     intent_name = selected_cmd["intent"]
                     risk_level = selected_cmd.get("risk_level", "safe")
+                    description = selected_cmd.get("label") or intent_name
                     logger.info(
                         f"Command Palette dispatching plugin intent: '{intent_name}' (risk: {risk_level})"
                     )
+                    self.dispatcher.last_input_source = "command_palette"
+                    self.dispatcher.last_input_text = str(description)
                     action_payload = {
                         "action": "plugin",
                         "intent": intent_name,
                         "risk_level": risk_level,
+                        "description": str(description),
                     }
                     self.dispatcher.handle_dynamic(action_payload)
             except Exception as e:
@@ -458,9 +462,19 @@ class QtCommandPalette(QObject):
                     exc_info=True,
                 )
             finally:
-                if state_manager.get_state() != JarvisState.IDLE:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+                current_state = state_manager.get_state()
+                if current_state in (
+                    JarvisState.THINKING,
+                    JarvisState.EXECUTING,
+                    JarvisState.CONFIRMING_DRY_RUN,
+                    JarvisState.ERROR,
+                ):
                     logger.warning(
-                        f"State was {state_manager.get_state()} after Command Palette execution. Resetting to IDLE."
+                        f"State was {current_state} after Command Palette execution. Resetting to IDLE."
                     )
                     state_manager.set_state(JarvisState.IDLE)
 

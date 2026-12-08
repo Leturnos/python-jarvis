@@ -3,6 +3,8 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -16,14 +18,14 @@ from qfluentwidgets import Theme, setTheme
 
 from core.activation import is_screen_locked
 from core.ai.llm_agent import llm_agent
-from core.infra.config import config, reload_config, update_yaml_active_provider
+from core.infra.config import config, load_config, update_yaml_active_provider
 from core.infra.keyring_manager import KeyringManager
 from core.infra.logger_config import logger
 from core.infra.update_preferences import UpdatePreferenceManager
 from core.infra.updater import ReleaseInfo, UpdateManager
 from core.llm import LiteLLMProvider
 from core.runtime.state import JarvisState, state_manager
-from core.shared.constants import DEFAULT_PROVIDER
+from core.shared.constants import DEFAULT_MODELS, DEFAULT_PROVIDER
 from core.shared.utils import (
     get_resources_dir,
     is_autostart_enabled_check,
@@ -40,13 +42,14 @@ from core.ui.main_window import MainWindow
 from core.ui.notifications import (
     JarvisNotifier,
     clear_notification_bridge,
+    register_api_settings_callback,
     register_notification_bridge,
 )
 from core.ui.voice_overlay import VoiceOverlayHUD
 
 
 class QtAppController(QObject):
-    provider_switch_done = Signal(bool, str)
+    provider_switch_done = Signal(bool, str, int)
     update_available_boot = Signal(object)
     quit_requested = Signal()
     _QUIT_WATCHDOG_TIMEOUT_SEC: float = 2.0
@@ -95,12 +98,17 @@ class QtAppController(QObject):
         self.main_window.settings_tab.autostart_toggled.connect(
             self._on_settings_autostart_toggled
         )
+        self.main_window.settings_tab.command_palette_hotkey_changed.connect(
+            self.update_command_palette_hotkey
+        )
         self.voice_overlay = VoiceOverlayHUD()
         self.command_palette: QtCommandPalette | None = None
         self._cp_hotkey: str = "ctrl+shift+p"
         self._cp_was_pressed: bool = False
         self._cp_hook_registered: bool = False
         self._cp_poll_timer: QTimer | None = None
+        self._provider_switch_gen: int = 0
+        self._active_tray_click_cb: Callable[[], None] | None = None
         ui_adapter.visual_state_updated.connect(self.voice_overlay.update_from_snapshot)
 
         self._has_shown_tray_message = False
@@ -116,7 +124,12 @@ class QtAppController(QObject):
                 self.main_window.setStyleSheet(f.read())
 
         self._setup_tray()
-        register_notification_bridge(tray_icon=self.tray_icon, parent=self.app)
+        register_notification_bridge(
+            tray_icon=self.tray_icon,
+            parent=self.app,
+            on_tray_click_setter=self._set_tray_click_callback,
+        )
+        register_api_settings_callback(self.open_api_key_settings)
 
         if onboarding:
             self.show_window()
@@ -124,7 +137,13 @@ class QtAppController(QObject):
             self.main_window.stacked_widget.setCurrentWidget(
                 self.main_window.settings_tab
             )
-            active_provider = config.get("llm", {}).get("active_provider", "gemini")
+            self.main_window.settings_tab.sub_pivot.setCurrentItem("ai_keys")
+            self.main_window.settings_tab.sub_stack.setCurrentWidget(
+                self.main_window.settings_tab.pane_ai_keys
+            )
+            active_provider = config.get("llm", {}).get(
+                "active_provider", DEFAULT_PROVIDER
+            )
             prov_label = format_provider_name(active_provider)
             show_warning(
                 "Bem-vindo ao Jarvis!",
@@ -134,7 +153,9 @@ class QtAppController(QObject):
             )
         elif first_run:
             self.show_window()
-            active_provider = config.get("llm", {}).get("active_provider", "gemini")
+            active_provider = config.get("llm", {}).get(
+                "active_provider", DEFAULT_PROVIDER
+            )
             prov_label = format_provider_name(active_provider)
             show_success(
                 "Bem-vindo ao Jarvis!",
@@ -223,7 +244,7 @@ class QtAppController(QObject):
         vks: list[int] = []
         for part in parts:
             vk = vk_map.get(part)
-            if vk is None and len(part) == 1 and part.isalnum():
+            if vk is None and len(part) == 1 and part.isascii() and part.isalnum():
                 vk = ord(part.upper())
             if vk is None:
                 return None
@@ -240,7 +261,17 @@ class QtAppController(QObject):
             vks = self._resolve_physical_vks(hotkey_str)
             if not vks:
                 return False
-            return all(bool(win32api.GetAsyncKeyState(vk) & 0x8000) for vk in vks)
+            if not all(bool(win32api.GetAsyncKeyState(vk) & 0x8000) for vk in vks):
+                return False
+            # Windows ABNT2/AltGr injects LCtrl+RAlt; reject generic ctrl+alt when triggered by AltGr alone
+            if win32con.VK_CONTROL in vks and win32con.VK_MENU in vks:
+                rmenu = bool(win32api.GetAsyncKeyState(win32con.VK_RMENU) & 0x8000)
+                lctrl = bool(win32api.GetAsyncKeyState(win32con.VK_LCONTROL) & 0x8000)
+                lmenu = bool(win32api.GetAsyncKeyState(win32con.VK_LMENU) & 0x8000)
+                rctrl = bool(win32api.GetAsyncKeyState(win32con.VK_RCONTROL) & 0x8000)
+                if rmenu and lctrl and not (lmenu or rctrl):
+                    return False
+            return True
         except Exception:
             return False
 
@@ -370,6 +401,7 @@ class QtAppController(QObject):
 
         self.tray_icon.setContextMenu(self.tray_menu)
         self.tray_icon.activated.connect(self._on_tray_activated)
+        self.tray_icon.messageClicked.connect(self._on_tray_message_clicked)
         self.tray_icon.show()
 
     def _update_menu_states(self) -> None:
@@ -418,6 +450,8 @@ class QtAppController(QObject):
             self.command_palette.show()
 
     def _set_suspended(self) -> None:
+        if hasattr(self.tray_adapter, "mute_until"):
+            self.tray_adapter.mute_until = 0.0
         state_manager.set_state(JarvisState.SLEEPING)
 
     def _toggle_autostart(self) -> None:
@@ -436,33 +470,40 @@ class QtAppController(QObject):
         if not KeyringManager.validate_provider_key(provider):
             JarvisNotifier().notify(
                 "Jarvis",
-                f"Chave de API de {prov_label} não configurada.",
-                duration=3,
+                f"Chave de API de {prov_label} não configurada. Clique para configurar.",
+                duration=4,
                 level="warning",
+                on_click=partial(self.open_api_key_settings, provider),
             )
             self._update_menu_states()
             return
 
-        # Reload configuration dynamically in case the user modified config.yaml
-        current_config = reload_config()
+        # Read latest config without clearing in-memory dicts referenced by ActivationManager
+        current_config = load_config()
+        self._provider_switch_gen += 1
+        switch_gen = self._provider_switch_gen
 
         # Run 1-token completion test in background
         def run_test() -> None:
             llm_config = current_config.get("llm", {})
-            model_name = (
-                llm_config.get("providers", {}).get(provider, {}).get("model", "")
-            )
+            model_name = llm_config.get("providers", {}).get(provider, {}).get(
+                "model", ""
+            ) or DEFAULT_MODELS.get(provider, "")
             try:
                 test_provider = LiteLLMProvider(provider=provider, model=model_name)
                 success = test_provider.test_connection()
             except Exception as e:
                 logger.error(f"Failed to create test provider or run check: {e}")
                 success = False
-            self.provider_switch_done.emit(success, provider)
+            self.provider_switch_done.emit(success, provider, switch_gen)
 
         threading.Thread(target=run_test, daemon=True).start()
 
-    def _on_provider_switch_done(self, success: bool, provider: str) -> None:
+    def _on_provider_switch_done(
+        self, success: bool, provider: str, gen: int = 0
+    ) -> None:
+        if gen and gen != self._provider_switch_gen:
+            return
         prov_label = format_provider_name(provider)
         if success:
             config["llm"]["active_provider"] = provider
@@ -484,9 +525,10 @@ class QtAppController(QObject):
         else:
             JarvisNotifier().notify(
                 "Jarvis",
-                f"Falha na conexão ou chave inválida para {prov_label}.",
-                duration=4,
+                f"Falha na conexão ou chave inválida para {prov_label}. Clique para configurar.",
+                duration=5,
                 level="warning",
+                on_click=partial(self.open_api_key_settings, provider),
             )
         self._update_menu_states()
 
@@ -504,6 +546,7 @@ class QtAppController(QObject):
         if getattr(self, "_is_quitting", False):
             return
         if hasattr(self, "tray_icon") and not self._has_shown_tray_message:
+            self._active_tray_click_cb = None
             JarvisNotifier().notify(
                 "Jarvis",
                 "O Jarvis continua rodando em segundo plano.",
@@ -776,15 +819,6 @@ class QtAppController(QObject):
             except Exception as e:
                 logger.debug(f"Could not update settings tab on notification: {e}")
 
-        if hasattr(self, "tray_icon") and self.tray_icon:
-            try:
-                self.tray_icon.messageClicked.connect(
-                    self._on_update_tray_message_clicked,
-                    Qt.ConnectionType.UniqueConnection,
-                )
-            except Exception:
-                pass
-
         if (
             hasattr(self, "main_window")
             and self.main_window
@@ -797,6 +831,8 @@ class QtAppController(QObject):
                 duration=9000,
             )
         else:
+            if hasattr(self, "tray_icon") and self.tray_icon:
+                self._active_tray_click_cb = self._on_update_tray_message_clicked
             JarvisNotifier().notify(
                 f"Jarvis — Nova Versão {info.version}",
                 "Uma nova versão está disponível. Clique para abrir as configurações e atualizar.",
@@ -804,6 +840,39 @@ class QtAppController(QObject):
                 level="info",
                 on_click=self._on_update_tray_message_clicked,
             )
+
+    def _set_tray_click_callback(self, callback: Callable[[], None] | None) -> None:
+        self._active_tray_click_cb = callback
+
+    def open_api_key_settings(self, provider: str | None = None) -> None:
+        """Opens Settings > AI sub-tab and focuses the API key input field."""
+        self.show_window()
+        self.main_window.pivot.setCurrentItem("settings")
+        self.main_window.stacked_widget.setCurrentWidget(self.main_window.settings_tab)
+        settings_tab = self.main_window.settings_tab
+        if hasattr(settings_tab, "sub_pivot") and hasattr(settings_tab, "pane_ai_keys"):
+            try:
+                settings_tab.sub_pivot.setCurrentItem("ai_keys")
+                settings_tab.sub_stack.setCurrentWidget(settings_tab.pane_ai_keys)
+            except Exception:
+                pass
+        if (
+            provider
+            and hasattr(settings_tab, "providers")
+            and hasattr(settings_tab, "provider_combo")
+            and provider in settings_tab.providers
+        ):
+            settings_tab.provider_combo.setCurrentIndex(
+                settings_tab.providers.index(provider)
+            )
+        if hasattr(settings_tab, "api_key_input"):
+            settings_tab.api_key_input.setFocus()
+
+    def _on_tray_message_clicked(self) -> None:
+        cb = self._active_tray_click_cb
+        self._active_tray_click_cb = None
+        if callable(cb):
+            cb()
 
     def _on_update_tray_message_clicked(self) -> None:
         """Navigates to Settings > System tab, scrolls to bottom, and highlights the update card."""

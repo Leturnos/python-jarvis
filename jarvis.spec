@@ -34,6 +34,7 @@ package_datas = [
     'piper_onnx',
     'phonemizer',
     'language_tags',
+    'tzdata',
 ]
 for pkg in package_datas:
     pkg_datas = collect_data_files(pkg)

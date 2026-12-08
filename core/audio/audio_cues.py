@@ -1,6 +1,8 @@
+import atexit
 import io
 import math
 import struct
+import threading
 import time
 import wave
 import winsound
@@ -19,6 +21,7 @@ class CueType(StrEnum):
 
 
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="AudioCueWorker")
+atexit.register(_executor.shutdown, wait=False)
 
 
 @lru_cache(maxsize=16)
@@ -70,7 +73,7 @@ def _build_tone_wav(
 def _play_sound_async(frequency: int, duration: int) -> None:
     try:
         wav_bytes = _build_tone_wav(frequency, duration)
-        winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
+        winsound.PlaySound(wav_bytes, winsound.SND_MEMORY | winsound.SND_NODEFAULT)
     except Exception as e:
         logger.debug(f"Audio cue PlaySound error ({e}); falling back to winsound.Beep.")
         try:
@@ -85,7 +88,8 @@ class AudioCueManager:
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config.setdefault("audio_cues", {})
         self.debounce_ms = self.config.get("debounce_ms", 200)
-        self.last_cue_time = 0.0
+        self.last_cue_time = float("-inf")
+        self._lock = threading.Lock()
 
         freq_config = self.config.get("frequencies", {})
         self.cue_frequencies = {
@@ -116,12 +120,13 @@ class AudioCueManager:
         if not self.enabled:
             return False
 
-        now = time.time() * 1000
-        if now - self.last_cue_time < self.debounce_ms:
-            logger.debug(f"Audio cue '{cue_type}' debounced.")
-            return False
+        with self._lock:
+            now = time.monotonic() * 1000.0
+            if now - self.last_cue_time < self.debounce_ms:
+                logger.debug(f"Audio cue '{cue_type}' debounced.")
+                return False
+            self.last_cue_time = now
 
-        self.last_cue_time = now
         freq, dur = self.cue_frequencies.get(cue_type, (800, 80))
         _executor.submit(_play_sound_async, freq, dur)
         return True

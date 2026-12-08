@@ -88,6 +88,7 @@ class JarvisController:
         self.activation_manager = ActivationManager(config)
 
         # State Variables
+        self._model_lock = threading.Lock()
         self.ignore_audio_until = 0.0
         self._was_speaking = False
         self.cooldown = 0
@@ -160,7 +161,6 @@ class JarvisController:
                                 "Microphone became unavailable during active capture; resetting to IDLE."
                             )
                             self._reset_capture_windows()
-                            self._pending_plan = None
                             state_manager.set_state(JarvisState.IDLE)
                         continue
 
@@ -207,15 +207,15 @@ class JarvisController:
 
                         # 4. State-based Logic
                         if now < self.ignore_audio_until:
-                            self.ui.update(status="Ignoring Audio (Self-Feedback)")
+                            self.ui.update(status="Aguardando...")
                             continue
 
                         if current_state == JarvisState.MUTED:
-                            self.ui.update(status="MUTED")
+                            self.ui.update(status="Silenciado")
                             continue
 
                         if current_state == JarvisState.SLEEPING:
-                            self.ui.update(status="SLEEPING")
+                            self.ui.update(status="Dormindo")
 
                             # Allow waking up via PTT only if screen is not locked
                             if not context.is_screen_locked:
@@ -242,7 +242,18 @@ class JarvisController:
                                     "Lock screen engaged during confirmation. Cancelling confirmation."
                                 )
                                 self.confirmation_frames = []
-                                self._pending_plan = None
+                                active_dialog = getattr(
+                                    self.dispatcher, "active_dialog", None
+                                )
+                                if active_dialog is not None and hasattr(
+                                    active_dialog, "reject"
+                                ):
+                                    try:
+                                        active_dialog.reject()
+                                    except Exception as e:
+                                        logger.debug(
+                                            f"Error rejecting active confirmation dialog: {e}"
+                                        )
                                 state_manager.set_state(JarvisState.SUSPENDED)
                                 continue
                             if self._is_tts_busy():
@@ -279,7 +290,7 @@ class JarvisController:
                                 continue
 
                             if self._is_tts_busy():
-                                self.ui.update(status="Ignoring Audio (Self-Feedback)")
+                                self.ui.update(status="Aguardando...")
                                 continue
 
                             self._handle_listening(pcm, rms, now)
@@ -309,11 +320,12 @@ class JarvisController:
             JarvisState.SUSPENDED,
             JarvisState.SLEEPING,
         ):
-            # Unload heavy models when entering muted, suspended, or sleeping state
-            stt_engine.unload()
+            # Unload heavy models asynchronously when entering muted, suspended, or sleeping state
+            threading.Thread(target=stt_engine.unload, daemon=True).start()
             if self.model and hasattr(self.model, "reset"):
                 try:
-                    self.model.reset()
+                    with self._model_lock:
+                        self.model.reset()
                 except Exception as e:
                     logger.debug(f"Resetting wakeword model during suspend: {e}")
         elif (
@@ -345,7 +357,9 @@ class JarvisController:
                 f"Transition {old_state.name} -> IDLE. Resetting buffers and applying cooldown."
             )
             try:
-                self.model.reset()
+                if self.model and hasattr(self.model, "reset"):
+                    with self._model_lock:
+                        self.model.reset()
                 now = time.time()
                 self.ignore_audio_until = now + 0.8
                 self.cooldown = now + self.cooldown_seconds
@@ -511,9 +525,9 @@ class JarvisController:
 
     def _handle_suspended(self, context: ActivationContext) -> None:
         if context.is_screen_locked:
-            self.ui.update(status="SUSPENDED (Lock Screen)")
+            self.ui.update(status="Suspenso (Tela Bloqueada)")
         else:
-            self.ui.update(status="SUSPENDED (Fullscreen)")
+            self.ui.update(status="Suspenso (Tela Cheia)")
         action_obj = self.activation_manager.evaluate(context)
         if action_obj.action_type == ActivationActionType.TRIGGER_PTT_START:
             logger.info("Waking up from Suspended via PTT!")
@@ -536,7 +550,9 @@ class JarvisController:
             self.ui.update(status="Sem sinal do microfone")
         else:
             self.ui.update(
-                status="Pronto" if context.timestamp > self.cooldown else "Cooldown"
+                status="Pronto"
+                if context.timestamp > self.cooldown
+                else "Aguardando..."
             )
 
         highest_score = 0.0
@@ -547,8 +563,19 @@ class JarvisController:
             .get("speech_rms", 20.0)
         )
 
-        if rms > speech_rms_threshold and context.timestamp > self.cooldown:
-            prediction = self.model.predict(pcm)
+        wakeword_active = (
+            self.model is not None
+            and self.activation_manager.mode in ("hybrid", "always_listening")
+            and self.activation_manager.ww_config.get("enabled", True)
+        )
+
+        if (
+            wakeword_active
+            and rms > speech_rms_threshold
+            and context.timestamp > self.cooldown
+        ):
+            with self._model_lock:
+                prediction = self.model.predict(pcm)
             for model_key, score in prediction.items():
                 if score > highest_score:
                     highest_score = float(score)
@@ -628,7 +655,8 @@ class JarvisController:
 
         highest_score = 0.0
         if self.model is not None:
-            prediction = self.model.predict(pcm)
+            with self._model_lock:
+                prediction = self.model.predict(pcm)
             configured_keyword = (
                 self.config.get("voice_activation", {})
                 .get("wake_word", {})
@@ -674,7 +702,7 @@ class JarvisController:
         logger.info(
             f"Applied live audio calibration: threshold={self.threshold:.2f}, "
             f"volume_multiplier={volume_multiplier:.2f}x"
-            + (f", speech_rms={speech_rms:.1f}" if speech_rms else "")
+            + (f", speech_rms={speech_rms:.1f}" if speech_rms is not None else "")
         )
 
     def _cleanup(self) -> None:

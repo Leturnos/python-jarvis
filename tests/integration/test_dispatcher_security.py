@@ -574,8 +574,8 @@ def test_execute_plan_authorized_flag_is_isolated_per_thread(dispatcher):
         assert thread_a_entered.wait(timeout=3.0)
         with patch("core.execution.dispatcher.history_manager.log_execution"):
             results["b_direct"] = dispatcher.execute_plan(direct_plan_b)
+            allow_thread_a_continue.set()
             results["b_safe"] = dispatcher.handle_plan(safe_plan_b)
-        allow_thread_a_continue.set()
 
     t_a = threading.Thread(target=run_a, name="thread_a")
     t_b = threading.Thread(target=run_b, name="thread_b")

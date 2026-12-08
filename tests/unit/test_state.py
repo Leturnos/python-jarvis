@@ -182,3 +182,44 @@ def test_suspended_transitions_from_listening_and_confirming_dry_run(
         assert invalid_warnings == []
     finally:
         jarvis_logger.propagate = original_propagate
+
+
+def test_state_manager_callback_can_read_state_without_deadlocking() -> None:
+    import threading
+
+    sm = StateManager()
+    seen: list[tuple[JarvisState, dict]] = []
+    done = threading.Event()
+
+    def cb(_old: JarvisState, _new: JarvisState, _ctx: dict) -> None:
+        seen.append((sm.get_state(), sm.get_context()))
+        done.set()
+
+    sm.add_callback(cb)
+    t = threading.Thread(
+        target=lambda: sm.set_state(JarvisState.LISTENING, context={"k": "v"}),
+        daemon=True,
+    )
+    t.start()
+    assert done.wait(timeout=1.0), "StateManager.set_state deadlocked inside callback!"
+    t.join(timeout=1.0)
+    assert seen == [(JarvisState.LISTENING, {"k": "v"})]
+
+
+def test_suspended_to_listening_transition_is_allowed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sm = StateManager()
+    jarvis_logger = logging.getLogger("Jarvis")
+    orig_prop = jarvis_logger.propagate
+    jarvis_logger.propagate = True
+    caplog.set_level("WARNING", logger="Jarvis")
+    try:
+        sm.set_state(JarvisState.SUSPENDED)
+        sm.set_state(JarvisState.LISTENING)
+        assert sm.get_state() == JarvisState.LISTENING
+        assert not any(
+            "Invalid transition attempt" in r.message for r in caplog.records
+        )
+    finally:
+        jarvis_logger.propagate = orig_prop

@@ -17,6 +17,7 @@ from core.llm import LLMAuthenticationError, LLMRateLimitError
 from core.plugins.plugin_manager import plugin_manager
 from core.runtime.state import JarvisState, state_manager
 from core.shared.errors import BusinessError, TechnicalError
+from core.ui.notifications import get_api_settings_callback
 
 # Singleton for the worker session
 resolver = CommandResolver()
@@ -102,9 +103,7 @@ def _handle_llm(job: Job, dispatcher: Any, notifier: Any) -> bool:
             notifier.notify("Jarvis", f"Entendi: '{job.payload_text}'.")
 
     dispatcher.last_input_text = job.payload_text
-    dispatcher.last_input_source = (
-        getattr(dispatcher, "last_input_source", "voice_llm") or "voice_llm"
-    )
+    dispatcher.last_input_source = "voice_llm"
 
     # 2. Command Resolution (Separated Logic)
     result = resolver.resolve(job.payload_text)
@@ -195,7 +194,7 @@ def _handle_llm(job: Job, dispatcher: Any, notifier: Any) -> bool:
             raise  # Propagate to prevent retry of LLM_DYNAMIC
     else:
         plan = ExecutionPlan.from_dict(action_json)
-        dispatcher.handle_plan(plan)
+        return bool(dispatcher.handle_plan(plan))
 
     return True
 
@@ -232,6 +231,35 @@ HANDLERS = {
     JobType.REPLAY: _handle_replay,
     JobType.CREATE_MACRO: _handle_create_macro,
 }
+
+
+def _find_exception_in_chain(
+    exc: BaseException, target_types: tuple[type[BaseException], ...]
+) -> BaseException | None:
+    """Walks __cause__ and __context__ links to find the first matching exception type."""
+    visited: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if isinstance(current, target_types):
+            return current
+        current = (
+            current.__cause__ if current.__cause__ is not None else current.__context__
+        )
+    return None
+
+
+def _has_status_code_in_chain(exc: BaseException, target_code: int) -> bool:
+    visited: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if getattr(current, "status_code", None) == target_code:
+            return True
+        current = (
+            current.__cause__ if current.__cause__ is not None else current.__context__
+        )
+    return False
 
 
 def command_worker(
@@ -285,16 +313,17 @@ def command_worker(
                     break  # STOP immediately, do not retry business errors
 
                 except TechnicalError as te:
-                    cause = te.__cause__
-                    is_auth_error = isinstance(cause, LLMAuthenticationError)
-                    is_rate_limit = isinstance(cause, LLMRateLimitError)
+                    matched_err = _find_exception_in_chain(
+                        te, (LLMAuthenticationError, LLMRateLimitError)
+                    )
+                    is_auth_error = isinstance(matched_err, LLMAuthenticationError)
+                    is_rate_limit = isinstance(matched_err, LLMRateLimitError)
 
-                    status_code = getattr(cause, "status_code", None)
                     is_quota_exhausted = False
 
                     # 429 is a rate limit status code by default, but could represent quota exhaustion
-                    if is_rate_limit or status_code == 429:
-                        err_msg = str(cause).lower()
+                    if is_rate_limit or _has_status_code_in_chain(te, 429):
+                        err_msg = str(matched_err or te.__cause__ or te).lower()
                         if any(
                             k in err_msg
                             for k in [
@@ -318,6 +347,21 @@ def command_worker(
                             dispatcher.tts_engine.speak(
                                 "Chave de API inválida ou não configurada."
                             )
+                            if notifier is not None:
+                                api_cb = get_api_settings_callback()
+                                try:
+                                    notifier.notify(
+                                        "Jarvis — Chave de API necessária",
+                                        "Chave de API inválida ou não configurada. Clique para abrir as configurações de IA.",
+                                        duration=6,
+                                        level="warning",
+                                        on_click=api_cb,
+                                    )
+                                except TypeError:
+                                    notifier.notify(
+                                        "Jarvis — Chave de API necessária",
+                                        "Chave de API inválida ou não configurada. Abra Configurações → IA.",
+                                    )
                         else:
                             dispatcher.tts_engine.speak(
                                 "Desculpe, estou sem cota ou créditos no provedor de IA no momento."

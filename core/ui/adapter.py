@@ -142,6 +142,13 @@ class JarvisTrayAdapter:
     def __init__(self, notifier: Any = None) -> None:
         self.notifier = notifier
         self.mute_until = 0.0
+        state_manager.add_callback(self._on_state_change)
+
+    def _on_state_change(
+        self, _old: JarvisState, new_state: JarvisState, _ctx: Any = None
+    ) -> None:
+        if new_state != JarvisState.MUTED and self.mute_until != 0.0:
+            self.mute_until = 0.0
 
     def set_mute(self, minutes: int) -> None:
         if minutes == 0:
@@ -164,12 +171,15 @@ class JarvisTrayAdapter:
                 self.notifier.notify("Jarvis", msg, level="info")
 
     def is_muted(self) -> bool:
-        if self.mute_until == 0.0:
-            return state_manager.get_state() in (
-                JarvisState.MUTED,
+        current_state = state_manager.get_state()
+        if current_state != JarvisState.MUTED:
+            self.mute_until = 0.0
+            return current_state in (
                 JarvisState.SLEEPING,
                 JarvisState.SUSPENDED,
             )
+        if self.mute_until == 0.0:
+            return True
         if time.time() > self.mute_until:
             self.mute_until = 0.0
             state_manager.set_state(JarvisState.IDLE)

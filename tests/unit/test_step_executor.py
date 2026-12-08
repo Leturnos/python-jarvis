@@ -27,9 +27,13 @@ def test_step_executor_command_safe_split(mock_run):
 
     success = executor.execute_step(step)
     assert success is True
-    mock_run.assert_called_once_with(
-        ["git", "commit", "-m", "feat: test"], shell=False, check=True
-    )
+    mock_run.assert_called_once()
+    call_args, call_kwargs = mock_run.call_args
+    assert call_args[0] == ["git", "commit", "-m", "feat: test"]
+    assert call_kwargs["shell"] is False
+    assert call_kwargs["check"] is True
+    assert call_kwargs["timeout"] == 30.0
+    assert call_kwargs["capture_output"] is True
 
 
 @patch("subprocess.run")
@@ -44,9 +48,13 @@ def test_step_executor_command_builtin_allowed(mock_run):
 
     success = executor.execute_step(step)
     assert success is True
-    mock_run.assert_called_once_with(
-        ["cmd", "/c", 'echo "hello world"'], shell=False, check=True
-    )
+    mock_run.assert_called_once()
+    call_args, call_kwargs = mock_run.call_args
+    assert call_args[0] == ["cmd", "/c", 'echo "hello world"']
+    assert call_kwargs["shell"] is False
+    assert call_kwargs["check"] is True
+    assert call_kwargs["timeout"] == 30.0
+    assert call_kwargs["capture_output"] is True
 
 
 @patch("subprocess.run")
@@ -205,3 +213,36 @@ def test_step_executor_handles_none_tts_engine_gracefully(mock_run):
     # Should not raise AttributeError when tts_engine is None
     success = executor.execute_step(step)
     assert success is False
+
+
+def test_open_app_failure_returns_false_to_abort_following_keystrokes() -> None:
+    wm = MagicMock()
+    wm.open_and_stabilize_app.side_effect = FileNotFoundError("missing.exe")
+    executor = StepExecutor({}, wm)
+    step = ExecutionStep(StepType.OPEN_APP, {"target": "missing.exe"})
+    assert executor.execute_step(step) is False
+
+
+def test_command_step_timeout_returns_false(monkeypatch) -> None:
+    import subprocess
+
+    monkeypatch.setattr(
+        "subprocess.run",
+        MagicMock(side_effect=subprocess.TimeoutExpired(["ping"], 30)),
+    )
+    executor = StepExecutor({}, MagicMock())
+    step = ExecutionStep(StepType.COMMAND, {"command": "ping 127.0.0.1"})
+    assert executor.execute_step(step) is False
+
+
+def test_command_step_blocks_nested_shell_with_metacharacters_when_use_cmd_false(
+    monkeypatch,
+) -> None:
+    run_mock = MagicMock()
+    monkeypatch.setattr("subprocess.run", run_mock)
+    executor = StepExecutor({"integrations": {"use_cmd": False}}, MagicMock())
+    step = ExecutionStep(
+        StepType.COMMAND, {"command": "powershell -Command whoami; calc"}
+    )
+    assert executor.execute_step(step) is False
+    run_mock.assert_not_called()

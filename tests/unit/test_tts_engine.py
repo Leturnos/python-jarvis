@@ -12,7 +12,7 @@ def test_tts_engine_lifecycle():
         engine = TTSEngine(config)
         assert engine.is_speaking is False
         engine.speak("Test speech")
-        assert engine._speech_queue.get() == "Test speech"
+        assert engine._speech_queue.get() == (0, "Test speech", None)
         engine.stop()
         assert engine._stop_tts.is_set()
 
@@ -24,9 +24,9 @@ def test_tts_engine_sentence_pipelining():
         multi = "Primeira frase. Segunda frase! Terceira frase?"
         engine.speak(multi)
 
-        assert engine._speech_queue.get() == "Primeira frase."
-        assert engine._speech_queue.get() == "Segunda frase!"
-        assert engine._speech_queue.get() == "Terceira frase?"
+        assert engine._speech_queue.get() == (0, "Primeira frase.", None)
+        assert engine._speech_queue.get() == (0, "Segunda frase!", None)
+        assert engine._speech_queue.get() == (0, "Terceira frase?", None)
         assert engine._speech_queue.empty()
 
 
@@ -81,8 +81,8 @@ def test_tts_engine_rate_to_length_scale_and_preview():
         engine.speak("Frase antiga")
         engine.speak_preview("Teste de voz. Segunda parte!", voice_id="jarvis_mk3")
         assert engine._preview_voice_override == "jarvis_mk3"
-        assert engine._speech_queue.get() == "Teste de voz."
-        assert engine._speech_queue.get() == "Segunda parte!"
+        assert engine._speech_queue.get() == (1, "Teste de voz.", "jarvis_mk3")
+        assert engine._speech_queue.get() == (1, "Segunda parte!", "jarvis_mk3")
 
 
 def test_trim_pcm_silence_removes_outer_silence_with_margin():
@@ -470,3 +470,115 @@ def test_speak_stream_chunk_bypasses_duplicate_debounce_and_clear_queue_drops_pr
     assert engine._speech_queue.empty()
     assert engine._playback_queue.empty()
     assert engine.has_pending_speech is False
+
+
+def test_sapi5_speak_aborts_promptly_on_clear_queue():
+    from core.audio.tts_engine import _PreparedUtterance
+
+    cfg = {"tts": {"voice_keyword": "maria"}}
+    with patch("core.audio.tts_engine.threading.Thread"):
+        engine = TTSEngine(cfg)
+
+    voice = MagicMock()
+    waits = 0
+
+    def fake_wait_until_done(_ms: int) -> bool:
+        nonlocal waits
+        waits += 1
+        if waits >= 2:
+            engine._abort_current.set()
+        return False
+
+    voice.WaitUntilDone.side_effect = fake_wait_until_done
+    item = _PreparedUtterance(
+        generation=engine._queue_generation,
+        text="Frase longa para testar interrupção.",
+        voice_id="sapi5_default",
+        rate=2,
+        volume=100,
+        synth=None,
+        synth_ms=0.0,
+    )
+    engine._play_prepared_utterance(item=item, voice=voice, pa=None, drain=True)
+    voice.Speak.assert_any_call("Frase longa para testar interrupção.", 1)
+    voice.Speak.assert_any_call("", 3)
+
+
+def test_sapi5_dispatch_failure_does_not_kill_neural_playback_worker():
+    import threading
+
+    cfg = {"tts": {"active_voice_id": "jarvis_mk3"}}
+    with patch("core.audio.tts_engine.threading.Thread"):
+        engine = TTSEngine(cfg)
+
+    played: list[str] = []
+
+    def fake_play(pcm, sr, pa=None, drain=True):
+        played.append("ok")
+        engine._stop_tts.set()
+
+    from core.audio.tts_engine import _PreparedUtterance
+
+    engine._playback_queue.put(
+        _PreparedUtterance(
+            generation=engine._queue_generation,
+            text="Oi",
+            voice_id="jarvis_mk3",
+            rate=0,
+            volume=100,
+            synth=(np.ones(10, dtype=np.int16), 22050),
+            synth_ms=1.0,
+        )
+    )
+    engine._prepared_count = 1
+
+    with (
+        patch("core.audio.tts_engine.pythoncom.CoInitialize"),
+        patch("core.audio.tts_engine.pythoncom.CoUninitialize"),
+        patch(
+            "core.audio.tts_engine.win32com.client.Dispatch",
+            side_effect=RuntimeError("SAPI broken"),
+        ),
+        patch.object(engine, "_play_pcm_int16", side_effect=fake_play),
+    ):
+        t = threading.Thread(target=engine._playback_worker, daemon=True)
+        t.start()
+        t.join(timeout=2.0)
+
+    assert played == ["ok"]
+    assert engine.has_pending_speech is False
+
+
+def test_piper_construction_runs_outside_cache_lock():
+    cfg = {"tts": {"active_voice_id": "jarvis_mk3"}}
+    with patch("core.audio.tts_engine.threading.Thread"):
+        engine = TTSEngine(cfg)
+
+    lock_acquired_during_piper = []
+
+    def fake_piper(**_kwargs):
+        acquired = engine._cache_lock.acquire(blocking=False)
+        lock_acquired_during_piper.append(acquired)
+        if acquired:
+            engine._cache_lock.release()
+        return MagicMock()
+
+    with patch("core.audio.tts_engine.Piper", side_effect=fake_piper):
+        engine._get_or_load_piper("k1", "a.onnx", "a.onnx.json")
+
+    assert lock_acquired_during_piper == [True]
+
+
+def test_speech_queue_items_carry_generation_and_voice_override_tuple():
+    cfg = {"tts": {"active_voice_id": "jarvis_mk3"}}
+    with patch("core.audio.tts_engine.threading.Thread"):
+        engine = TTSEngine(cfg)
+
+    engine.speak_preview("Teste", voice_id="friday_mk50")
+    queued = engine._speech_queue.get_nowait()
+    assert isinstance(queued, tuple)
+    assert len(queued) == 3
+    gen, text, voice_override = queued
+    assert gen == engine._queue_generation
+    assert text == "Teste"
+    assert voice_override == "friday_mk50"

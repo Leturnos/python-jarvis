@@ -1,4 +1,5 @@
 import json
+import shutil
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote
@@ -13,7 +14,7 @@ from core.media.models import (
 )
 from core.media.nlp import NLPProcessor
 from core.shared.constants import Timing
-from core.shared.paths import get_app_root
+from core.shared.paths import get_app_root, get_user_data_dir
 
 DEFAULT_PLAYLISTS_CATALOG: dict[str, Any] = {
     "intents": {
@@ -83,8 +84,9 @@ DEFAULT_PLAYLISTS_CATALOG: dict[str, Any] = {
 class SpotifyProvider:
     def __init__(self, playlists_path: str | Path | None = None) -> None:
         if playlists_path is None:
-            target_path = get_app_root() / "data" / "media" / "playlists.json"
-            self._ensure_playlists_file(target_path)
+            target_path = get_user_data_dir() / "media" / "playlists.json"
+            seed_path = get_app_root() / "data" / "media" / "playlists.json"
+            self._ensure_playlists_file(target_path, seed_path=seed_path)
             self.playlists_path = str(target_path)
         else:
             p = Path(playlists_path)
@@ -95,12 +97,21 @@ class SpotifyProvider:
         self.nlp = NLPProcessor(self.playlists_path)
 
     @staticmethod
-    def _ensure_playlists_file(target_path: Path) -> None:
-        """Creates data/media/playlists.json with default catalog if missing (e.g. after legacy updater /XD data)."""
+    def _ensure_playlists_file(
+        target_path: Path, seed_path: Path | None = None
+    ) -> None:
+        """Creates playlists.json in user data dir, seeding from app root or defaults if missing."""
         if target_path.exists():
             return
         try:
             target_path.parent.mkdir(parents=True, exist_ok=True)
+            if (
+                seed_path is not None
+                and seed_path.exists()
+                and seed_path.resolve() != target_path.resolve()
+            ):
+                shutil.copy2(seed_path, target_path)
+                return
             with open(target_path, "w", encoding="utf-8") as f:
                 json.dump(DEFAULT_PLAYLISTS_CATALOG, f, ensure_ascii=False, indent=2)
         except OSError:

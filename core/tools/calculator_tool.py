@@ -1,5 +1,7 @@
 import ast
+import math
 import operator
+import unicodedata
 from collections.abc import Callable
 from typing import Any
 
@@ -162,9 +164,24 @@ class CalculatorTool(BaseTool):
 
     def _evaluate_math(self, expression: str) -> dict[str, Any]:
         clean_expr = expression.strip()
+        if len(clean_expr) > 256:
+            return {
+                "success": False,
+                "error": "Expressão matemática excede o limite de 256 caracteres.",
+            }
         try:
             tree = ast.parse(clean_expr, mode="eval")
+            if sum(1 for _ in ast.walk(tree)) > 64:
+                raise ValueError("Expressão matemática excede a complexidade máxima.")
             result = self._eval_ast_node(tree.body)
+            if isinstance(result, complex) or (
+                isinstance(result, float) and not math.isfinite(result)
+            ):
+                raise ValueError("Resultado matemático inválido ou não finito.")
+            if len(str(result)) > 1000:
+                raise ValueError(
+                    "Resultado numérico excede o tamanho máximo permitido."
+                )
             return {
                 "success": True,
                 "operation": "calculate",
@@ -187,7 +204,11 @@ class CalculatorTool(BaseTool):
 
     def _eval_ast_node(self, node: ast.AST) -> float | int:
         if isinstance(node, ast.Constant):
-            if isinstance(node.value, (int, float)):
+            if isinstance(node.value, (int, float)) and not isinstance(
+                node.value, bool
+            ):
+                if isinstance(node.value, float) and not math.isfinite(node.value):
+                    raise ValueError("Valor numérico não finito não permitido.")
                 return node.value
             raise ValueError(f"Literal não numérico não permitido: {node.value!r}")
 
@@ -206,6 +227,10 @@ class CalculatorTool(BaseTool):
 
             op_fn = self.ALLOWED_OPERATORS[op_type]
             res: float | int = op_fn(left, right)
+            if isinstance(res, complex) or (
+                isinstance(res, float) and not math.isfinite(res)
+            ):
+                raise ValueError("Resultado matemático complexo ou não finito.")
             return res
 
         if isinstance(node, ast.UnaryOp):
@@ -222,9 +247,23 @@ class CalculatorTool(BaseTool):
 
         raise ValueError(f"Expressão contém nó não permitido: {type(node).__name__}")
 
+    @staticmethod
+    def _normalize_unit(unit: str) -> str:
+        cleaned = unit.strip().lower().replace("°", "").replace("º", "")
+        return "".join(
+            ch
+            for ch in unicodedata.normalize("NFKD", cleaned)
+            if unicodedata.category(ch) != "Mn"
+        )
+
     def _convert_units(self, value: float, from_u: str, to_u: str) -> dict[str, Any]:
-        f_clean = from_u.strip().lower()
-        t_clean = to_u.strip().lower()
+        if not math.isfinite(value):
+            return {
+                "success": False,
+                "error": "Valor numérico inválido ou não finito para conversão.",
+            }
+        f_clean = self._normalize_unit(from_u)
+        t_clean = self._normalize_unit(to_u)
         f = self.UNIT_ALIASES.get(f_clean, f_clean)
         t = self.UNIT_ALIASES.get(t_clean, t_clean)
 

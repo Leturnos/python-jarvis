@@ -1,7 +1,14 @@
 from typing import Any
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QVBoxLayout,
+    QWidget,
+)
 
 from core.infra.config import config
 from core.runtime.state import JarvisState
@@ -23,13 +30,21 @@ class VoiceOverlayHUD(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.resize(340, 50)
 
-        layout = QHBoxLayout(self)
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
+
+        self.container_frame = QFrame(self)
+        self.container_frame.setObjectName("HUDContainer")
+        outer_layout.addWidget(self.container_frame)
+
+        layout = QHBoxLayout(self.container_frame)
         layout.setContentsMargins(15, 8, 15, 8)
         layout.setSpacing(10)
 
-        self.setStyleSheet(
+        self.container_frame.setStyleSheet(
             """
-            QWidget#HUDContainer {
+            QFrame#HUDContainer {
                 background-color: rgba(25, 25, 25, 220);
                 border: 1px solid rgba(255, 255, 255, 30);
                 border-radius: 20px;
@@ -51,15 +66,14 @@ class VoiceOverlayHUD(QWidget):
             }
             """
         )
-        self.setObjectName("HUDContainer")
 
-        self.icon_label = QLabel("🎙️", self)
+        self.icon_label = QLabel("🎙️", self.container_frame)
         layout.addWidget(self.icon_label)
 
-        self.status_label = QLabel("Jarvis Pronto", self)
+        self.status_label = QLabel("Jarvis Pronto", self.container_frame)
         layout.addWidget(self.status_label, stretch=1)
 
-        self.vol_bar = QProgressBar(self)
+        self.vol_bar = QProgressBar(self.container_frame)
         self.vol_bar.setRange(0, 100)
         self.vol_bar.setValue(0)
         self.vol_bar.setTextVisible(False)
@@ -82,6 +96,11 @@ class VoiceOverlayHUD(QWidget):
         if status == "Ready":
             status = "Pronto"
 
+        if state == JarvisState.IDLE and not self.isVisible():
+            self.status_label.setText(status)
+            self.vol_bar.setValue(volume)
+            return
+
         self.status_label.setText(status)
         self.vol_bar.setValue(volume)
 
@@ -101,8 +120,8 @@ class VoiceOverlayHUD(QWidget):
             JarvisState.EXECUTING,
         ):
             self.hide_timer.stop()
-            self._reposition_bottom_center()
             if not self.isVisible():
+                self._reposition_bottom_center()
                 self.show()
         elif state == JarvisState.IDLE:
             if self.isVisible() and not self.hide_timer.isActive():

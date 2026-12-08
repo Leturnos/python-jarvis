@@ -1,3 +1,4 @@
+import math
 import threading
 import time
 import uuid
@@ -112,23 +113,48 @@ class TimerTool(BaseTool):
 
     def _start_timer(
         self,
-        duration_seconds: float | None,
-        minutes: float | None,
-        label: str = "",
+        duration_seconds: float | str | None,
+        minutes: float | str | None,
+        label: str | None = "",
     ) -> dict[str, Any]:
         total_seconds = 0.0
-        if duration_seconds is not None and duration_seconds > 0:
-            total_seconds += float(duration_seconds)
-        if minutes is not None and minutes > 0:
-            total_seconds += float(minutes) * 60.0
+        try:
+            if duration_seconds is not None:
+                sec_val = float(duration_seconds)
+                if not math.isfinite(sec_val):
+                    return {
+                        "success": False,
+                        "error": "A duração do timer deve ser um número finito.",
+                    }
+                if sec_val > 0:
+                    total_seconds += sec_val
+            if minutes is not None:
+                min_val = float(minutes)
+                if not math.isfinite(min_val):
+                    return {
+                        "success": False,
+                        "error": "A duração em minutos deve ser um número finito.",
+                    }
+                if min_val > 0:
+                    total_seconds += min_val * 60.0
+        except (ValueError, TypeError):
+            return {
+                "success": False,
+                "error": "Informe valores numéricos válidos para a duração do timer.",
+            }
 
-        if total_seconds <= 0:
+        if not math.isfinite(total_seconds) or total_seconds <= 0:
             return {
                 "success": False,
                 "error": "A duração do timer deve ser maior que zero (informe seconds ou minutes).",
             }
+        if total_seconds > 86400:
+            return {
+                "success": False,
+                "error": "A duração máxima permitida para um timer é de 24 horas (86400s).",
+            }
 
-        timer_label = label.strip() or "Timer"
+        timer_label = (label or "").strip() or "Timer"
         tid = str(uuid.uuid4())[:8]
         now = time.time()
         end_time = now + total_seconds
@@ -150,6 +176,11 @@ class TimerTool(BaseTool):
         )
 
         with self._lock:
+            if len(self._active_timers) >= 20:
+                return {
+                    "success": False,
+                    "error": "Limite máximo de 20 timers ativos atingido.",
+                }
             self._active_timers[tid] = active
 
         # Start thread outside lock to prevent contention
@@ -170,15 +201,21 @@ class TimerTool(BaseTool):
             "message": f"Timer de {formatted_duration} para '{timer_label}' iniciado com sucesso.",
         }
 
-    def _start_pomodoro(self, minutes: float | None, label: str = "") -> dict[str, Any]:
+    def _start_pomodoro(
+        self, minutes: float | str | None, label: str | None = ""
+    ) -> dict[str, Any]:
+        try:
+            min_val = float(minutes) if minutes is not None else None
+        except (ValueError, TypeError):
+            min_val = None
         pomodoro_min = (
-            minutes
-            if (minutes is not None and minutes > 0)
+            min_val
+            if (min_val is not None and math.isfinite(min_val) and min_val > 0)
             else float(
                 config.get("tools", {}).get("timer", {}).get("pomodoro_minutes", 25)
             )
         )
-        pomo_label = label.strip() or "Pomodoro (Foco)"
+        pomo_label = (label or "").strip() or "Pomodoro (Foco)"
         return self._start_timer(
             duration_seconds=None, minutes=pomodoro_min, label=pomo_label
         )
@@ -222,12 +259,12 @@ class TimerTool(BaseTool):
                     "message": f"Todos os {count} timers foram cancelados.",
                 }
 
-            tid = timer_id.strip()
+            tid = (timer_id or "").strip()
             target_id = None
             if tid and tid in self._active_timers:
                 target_id = tid
-            elif label.strip():
-                clean_lbl = label.strip().lower()
+            elif (label or "").strip():
+                clean_lbl = (label or "").strip().lower()
                 for k, v in self._active_timers.items():
                     if clean_lbl in v.label.lower():
                         target_id = k
@@ -254,6 +291,7 @@ class TimerTool(BaseTool):
         """Callback invoked in background thread when the timer duration elapses."""
         with self._lock:
             self._active_timers.pop(timer_id, None)
+            tts_cb = self.tts_callback
 
         msg = f"Tempo esgotado para o timer: '{label}'!"
         logger.info(f"Timer triggered: {msg}")
@@ -271,9 +309,9 @@ class TimerTool(BaseTool):
 
         # 2. Spoken notification via TTS callback or fallback SAPI
         spoken_text = f"Atenção: o timer de {label} acabou de terminar."
-        if self.tts_callback:
+        if tts_cb:
             try:
-                self.tts_callback(spoken_text)
+                tts_cb(spoken_text)
                 return
             except Exception as e:
                 logger.warning(f"TTS callback failed on timer trigger: {e}")
@@ -284,12 +322,14 @@ class TimerTool(BaseTool):
             import win32com.client  # noqa: PLC0415
 
             pythoncom.CoInitialize()
+            voice = None
             try:
                 voice = win32com.client.Dispatch("SAPI.SpVoice")
                 voice.Speak(
                     spoken_text, 0
                 )  # Synchronous speaking in this background thread
             finally:
+                voice = None
                 pythoncom.CoUninitialize()
         except Exception as e:
             logger.debug(f"Direct SAPI speech fallback error: {e}")

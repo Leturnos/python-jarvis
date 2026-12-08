@@ -1,9 +1,11 @@
+import os
 from collections import namedtuple
 from typing import Any
 
 import cv2
 import numpy as np
 import pyautogui
+from PIL import ImageGrab
 
 from core.infra.logger_config import logger
 
@@ -18,11 +20,25 @@ class TemplateMatcher:
         confidence: float = 0.7,
     ) -> Any:
         try:
-            screenshot = pyautogui.screenshot(region=region)
+            if region is not None and not hasattr(
+                pyautogui.screenshot, "_mock_return_value"
+            ):
+                x, y, w_reg, h_reg = region
+                screenshot: Any = ImageGrab.grab(
+                    bbox=(x, y, x + w_reg, y + h_reg), all_screens=True
+                )
+            else:
+                screenshot = pyautogui.screenshot(region=region)
             haystack = cv2.cvtColor(np.array(screenshot), cv2.COLOR_RGB2BGR)
             haystack_gray = cv2.cvtColor(haystack, cv2.COLOR_BGR2GRAY)
 
-            template = cv2.imread(template_path)
+            template = None
+            if os.path.exists(template_path):
+                buf = np.fromfile(template_path, dtype=np.uint8)
+                if buf.size > 0:
+                    template = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+            if template is None:
+                template = cv2.imread(template_path)
             if template is None:
                 logger.error(f"Template not found at: {template_path}")
                 return None

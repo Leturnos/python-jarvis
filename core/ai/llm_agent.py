@@ -1,4 +1,5 @@
 import json
+import re
 import threading
 import unicodedata
 from collections.abc import Callable, Iterator
@@ -74,6 +75,9 @@ _CONTEXTUAL_REFERENCE_PREFIXES: tuple[str, ...] = (
     "entao ",
     "de novo",
 )
+_SYSTEM_INTENTS: frozenset[str] = frozenset(
+    {"sleep", "mute", "replay", "create_macro", "explain_last_action"}
+)
 
 
 class LLMAgent:
@@ -116,65 +120,121 @@ class LLMAgent:
         with self._lock:
             self._init_provider()
 
+    @staticmethod
+    def _extract_json_dict(raw_text: str) -> dict[str, Any]:
+        """Extracts and validates a JSON object from LLM text, tolerating markdown or prose."""
+        text = str(raw_text or "").strip()
+        fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
+        if fence_match:
+            text = fence_match.group(1).strip()
+
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            start = text.find("{")
+            end = text.rfind("}")
+            if start == -1 or end <= start:
+                raise
+            data = json.loads(text[start : end + 1])
+
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"Expected JSON object from LLM, got {type(data).__name__}"
+            )
+        return data
+
+    @staticmethod
+    def _extract_total_tokens(response: Any) -> int:
+        """Safely extracts integer total_tokens from an LLMResponse."""
+        usage = getattr(response, "usage", None)
+        if isinstance(usage, dict):
+            return int(usage.get("total_tokens", 0) or 0)
+        if usage is not None:
+            return int(getattr(usage, "total_tokens", 0) or 0)
+        return 0
+
     def _execute_with_fallback(self, prompt: str) -> Any:
         """Executes LLM request with automatic multi-provider fallback on failure."""
+        with self._lock:
+            primary = self.provider
+
         llm_cfg = config.get("llm", {})
         configured_providers = list(llm_cfg.get("providers", {}).keys())
         default_order = ["gemini", "openai", "anthropic", "deepseek", "openrouter"]
 
-        candidates = [self.provider.provider]
+        candidates = [primary.provider]
         for p in configured_providers + default_order:
             if p not in candidates:
                 candidates.append(p)
 
-        last_err = None
+        primary_err: Exception | None = None
+        last_err: Exception | None = None
         for prov_name in candidates:
             try:
-                if prov_name == self.provider.provider:
-                    prov_instance = self.provider
+                if prov_name == primary.provider:
+                    prov_instance = primary
                 else:
-                    logger.info(f"Attempting fallback LLM Provider '{prov_name}'...")
                     model_name = llm_cfg.get("providers", {}).get(prov_name, {}).get(
                         "model"
                     ) or DEFAULT_MODELS.get(prov_name, DEFAULT_MODELS["gemini"])
                     prov_instance = LiteLLMProvider(
                         provider=prov_name, model=model_name
                     )
+                    if not getattr(prov_instance, "api_key", None):
+                        logger.debug(
+                            f"Skipping unconfigured fallback LLM Provider '{prov_name}'."
+                        )
+                        continue
+                    logger.info(f"Attempting fallback LLM Provider '{prov_name}'...")
 
                 logger.info(f"Sending to LLM Provider ({prov_name})...")
                 return prov_instance.generate_content(prompt=prompt)
             except Exception as e:
                 logger.warning(f"LLM Provider '{prov_name}' failed: {e}")
                 last_err = e
+                if prov_name == primary.provider and primary_err is None:
+                    primary_err = e
 
-        raise TechnicalError(f"All LLM providers failed. Last error: {last_err}")
+        cause = primary_err or last_err
+        raise TechnicalError(
+            f"All LLM providers failed. Last error: {last_err}"
+        ) from cause
 
     def _stream_with_fallback(self, prompt: str) -> Iterator[str]:
         """Streams LLM text chunks with multi-provider fallback before the first chunk is emitted."""
+        with self._lock:
+            primary = self.provider
+
         llm_cfg = config.get("llm", {})
         configured_providers = list(llm_cfg.get("providers", {}).keys())
         default_order = ["gemini", "openai", "anthropic", "deepseek", "openrouter"]
 
-        candidates = [self.provider.provider]
+        candidates = [primary.provider]
         for p in configured_providers + default_order:
             if p not in candidates:
                 candidates.append(p)
 
+        primary_err: Exception | None = None
         last_err: Exception | None = None
         for prov_name in candidates:
             emitted_any = False
             try:
-                if prov_name == self.provider.provider:
-                    prov_instance = self.provider
+                if prov_name == primary.provider:
+                    prov_instance = primary
                 else:
-                    logger.info(
-                        f"Attempting fallback streaming LLM Provider '{prov_name}'..."
-                    )
                     model_name = llm_cfg.get("providers", {}).get(prov_name, {}).get(
                         "model"
                     ) or DEFAULT_MODELS.get(prov_name, DEFAULT_MODELS["gemini"])
                     prov_instance = LiteLLMProvider(
                         provider=prov_name, model=model_name
+                    )
+                    if not getattr(prov_instance, "api_key", None):
+                        logger.debug(
+                            f"Skipping unconfigured fallback streaming Provider '{prov_name}'."
+                        )
+                        continue
+                    logger.info(
+                        f"Attempting fallback streaming LLM Provider '{prov_name}'..."
                     )
 
                 logger.info(f"Streaming from LLM Provider ({prov_name})...")
@@ -186,15 +246,18 @@ class LLMAgent:
             except Exception as e:
                 logger.warning(f"Streaming LLM Provider '{prov_name}' failed: {e}")
                 last_err = e
+                if prov_name == primary.provider and primary_err is None:
+                    primary_err = e
                 if emitted_any:
                     # Do not switch providers mid-sentence after audio started streaming
                     raise TechnicalError(
                         f"Streaming interrupted mid-response on '{prov_name}': {e}"
                     ) from e
 
+        cause = primary_err or last_err
         raise TechnicalError(
             f"All streaming LLM providers failed. Last error: {last_err}"
-        )
+        ) from cause
 
     @staticmethod
     def _is_cacheable_tool_call(text: str, decision: dict[str, Any]) -> bool:
@@ -462,17 +525,8 @@ class LLMAgent:
             }
 
         try:
-            with self._lock:
-                response = self._execute_with_fallback(prompt=prompt)
-            result = response.content.strip()
-
-            # Clean up markdown
-            if result.startswith("```json"):
-                result = result[7:-3].strip()
-            elif result.startswith("```"):
-                result = result[3:-3].strip()
-
-            json_data = json.loads(result)
+            response = self._execute_with_fallback(prompt=prompt)
+            json_data = self._extract_json_dict(response.content or "")
 
             if json_data.get("type") == "action":
                 # Basic normalization for legacy compatibility if needed
@@ -511,7 +565,11 @@ class LLMAgent:
                     ]
 
                 # Two-stage fallback: if steps are missing or empty, invoke specialist planner
-                if not json_data.get("steps"):
+                # (except for built-in system intents handled natively by Dispatcher)
+                if (
+                    not json_data.get("steps")
+                    and json_data.get("intent") not in _SYSTEM_INTENTS
+                ):
                     logger.info(
                         "Action intent returned without steps. Invoking specialist planner..."
                     )
@@ -532,7 +590,7 @@ class LLMAgent:
             logger.info(f"LLM Response Parsed: {json_data}")
 
             # Log usage
-            total_tokens = response.usage.get("total_tokens", 0)
+            total_tokens = self._extract_total_tokens(response)
             rate_limiter.log_usage(token_count=total_tokens)
 
             # Sanitize output before saving or returning
@@ -546,6 +604,8 @@ class LLMAgent:
                 llm_cache.set(text, json_data)
 
             return json_data
+        except TechnicalError:
+            raise
         except LLMError as e:
             logger.error(f"LLM Provider Error: {e}")
             raise TechnicalError(f"LLM processing failed: {e}") from e
@@ -617,23 +677,14 @@ class LLMAgent:
         }}
         Retorne APENAS o JSON, sem markdown.
         """
+        if not rate_limiter.check_quotas():
+            logger.info("Rate limit reached during plan_action_steps.")
+            return []
+
         try:
-            with self._lock:
-                response = self._execute_with_fallback(prompt=prompt)
-            total_tokens = 0
-            if response.usage and isinstance(response.usage, dict):
-                total_tokens = response.usage.get("total_tokens", 0)
-            elif hasattr(response, "usage") and response.usage:
-                total_tokens = getattr(response.usage, "total_tokens", 0)
-            rate_limiter.log_usage(token_count=total_tokens)
-
-            result = response.content.strip()
-            if result.startswith("```json"):
-                result = result[7:-3].strip()
-            elif result.startswith("```"):
-                result = result[3:-3].strip()
-
-            data = json.loads(result)
+            response = self._execute_with_fallback(prompt=prompt)
+            rate_limiter.log_usage(token_count=self._extract_total_tokens(response))
+            data = self._extract_json_dict(response.content or "")
             steps = data.get("steps", [])
             return steps if isinstance(steps, list) else []
         except Exception as e:
@@ -774,19 +825,18 @@ class LLMAgent:
         emitted_sentences: list[str] = []
 
         try:
-            with self._lock:
-                for delta in self._stream_with_fallback(prompt=prompt):
-                    for raw_sentence in buffer.push(delta):
-                        sentence = self._clean_spoken_sentence(raw_sentence)
-                        if sentence:
-                            emitted_sentences.append(sentence)
-                            on_sentence(sentence)
-
-                for raw_sentence in buffer.flush():
+            for delta in self._stream_with_fallback(prompt=prompt):
+                for raw_sentence in buffer.push(delta):
                     sentence = self._clean_spoken_sentence(raw_sentence)
                     if sentence:
                         emitted_sentences.append(sentence)
                         on_sentence(sentence)
+
+            for raw_sentence in buffer.flush():
+                sentence = self._clean_spoken_sentence(raw_sentence)
+                if sentence:
+                    emitted_sentences.append(sentence)
+                    on_sentence(sentence)
         except Exception as e:
             logger.warning(f"Streaming tool synthesis failed for '{tool_name}': {e}")
             # Flush any partial buffered text if we already started speaking
@@ -825,6 +875,15 @@ class LLMAgent:
         When on_sentence is provided for purely informative tools, streams plain-text
         sentences directly to the callback for minimal time-to-first-speech.
         """
+        if not rate_limiter.check_quotas():
+            return {
+                "type": "chat",
+                "message": (
+                    "Atingi o limite de uso de IA por hoje.\nPosso continuar com "
+                    "comandos locais, ou você pode tentar novamente em algumas horas."
+                ),
+            }
+
         if (
             on_sentence is not None
             and tool_name in STREAMABLE_CHAT_TOOLS
@@ -890,27 +949,9 @@ class LLMAgent:
         Retorne APENAS o JSON estrito, sem formatação markdown (```json).
         """
         try:
-            with self._lock:
-                response = self._execute_with_fallback(prompt=prompt)
-            total_tokens = 0
-            if response.usage and isinstance(response.usage, dict):
-                total_tokens = response.usage.get("total_tokens", 0)
-            elif hasattr(response, "usage") and response.usage:
-                total_tokens = getattr(response.usage, "total_tokens", 0)
-            rate_limiter.log_usage(token_count=total_tokens)
-
-            result = response.content.strip()
-            if result.startswith("```json"):
-                result = result[7:-3].strip()
-            elif result.startswith("```"):
-                result = result[3:-3].strip()
-
-            json_data = json.loads(result)
-            if not isinstance(json_data, dict):
-                return {
-                    "type": "chat",
-                    "message": "Não foi possível formular uma resposta válida para o resultado da ferramenta.",
-                }
+            response = self._execute_with_fallback(prompt=prompt)
+            rate_limiter.log_usage(token_count=self._extract_total_tokens(response))
+            json_data = self._extract_json_dict(response.content or "")
 
             json_data = PromptGuard.sanitize_output(json_data)
             resp_type = str(json_data.get("type") or "").strip().lower()
@@ -952,19 +993,18 @@ class LLMAgent:
     @time_it
     def generate_text(self, prompt: str) -> str:
         """Generates raw text from the LLM for a given prompt."""
+        if not rate_limiter.check_quotas():
+            raise TechnicalError("Daily AI quota reached.")
+
         try:
             with self._lock:
-                logger.info(
-                    f"Sending prompt to LLM ({self.provider.provider}) for raw text generation..."
-                )
-                response = self._execute_with_fallback(prompt=prompt)
-            total_tokens = 0
-            if response.usage and isinstance(response.usage, dict):
-                total_tokens = response.usage.get("total_tokens", 0)
-            elif hasattr(response, "usage") and response.usage:
-                total_tokens = getattr(response.usage, "total_tokens", 0)
-            rate_limiter.log_usage(token_count=total_tokens)
-            return str(response.content.strip())
+                provider_name = self.provider.provider
+            logger.info(
+                f"Sending prompt to LLM ({provider_name}) for raw text generation..."
+            )
+            response = self._execute_with_fallback(prompt=prompt)
+            rate_limiter.log_usage(token_count=self._extract_total_tokens(response))
+            return str((response.content or "").strip())
         except Exception as e:
             logger.error(f"Error generating text from LLM: {e}")
             raise

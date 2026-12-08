@@ -256,19 +256,26 @@ class WindowManager:
                                     is_match = True
                             else:
                                 is_match = True
-                        elif executable_name:
-                            if self._matches_process(executable, executable_name):
-                                if window_title_pattern:
-                                    if re.search(
-                                        window_title_pattern, title, re.IGNORECASE
-                                    ):
-                                        is_match = True
-                                else:
-                                    is_match = True
                         elif window_title_pattern and re.search(
                             window_title_pattern, title, re.IGNORECASE
                         ):
-                            is_match = True
+                            editor_exes = {
+                                "code",
+                                "cursor",
+                                "pycharm64",
+                                "devenv",
+                                "windowsterminal",
+                            }
+                            exe_stem = executable.lower().removesuffix(".exe")
+                            if (
+                                not executable_name
+                                or self._matches_process(executable, executable_name)
+                                or exe_stem not in editor_exes
+                            ):
+                                is_match = True
+                        elif executable_name:
+                            if self._matches_process(executable, executable_name):
+                                is_match = True
                         if is_match:
                             matching_windows_list.append(info)
             except Exception as ex:
@@ -373,27 +380,27 @@ class WindowManager:
 
         # 3. Executable / Application handling
         else:
-            pids_before = self.find_processes()
+            if not process_name and expanded_target.lower().endswith(".exe"):
+                process_name = os.path.basename(expanded_target)
 
-            if os.path.exists(expanded_target) and expanded_target.endswith(
+            pids_before = self.find_processes(executable_name=process_name)
+
+            if os.path.exists(expanded_target) and expanded_target.lower().endswith(
                 (".exe", ".bat", ".cmd")
             ):
-                subprocess.Popen(expanded_target)
+                subprocess.Popen([expanded_target])
             else:
                 os.startfile(expanded_target)
 
             candidate_pids = set()
-            if not window_title_pattern:
+            if not window_title_pattern and not pids_before:
                 start_proc = time.time()
                 while time.time() - start_proc < proc_start_timeout:
-                    current_pids = self.find_processes()
+                    current_pids = self.find_processes(executable_name=process_name)
                     candidate_pids = current_pids - pids_before
                     if candidate_pids:
                         break
                     time.sleep(Timing.UI_STABILIZATION_SHORT)
-
-            if not process_name and expanded_target.lower().endswith(".exe"):
-                process_name = os.path.basename(expanded_target)
 
             if not candidate_pids and not process_name and not window_title_pattern:
                 time.sleep(Timing.UI_STABILIZATION_SHORT)

@@ -84,11 +84,30 @@ class LiteLLMProvider(BaseLLMProvider):
                 **kwargs,
             )
 
-            content = response.choices[0].message.content
+            choices = getattr(response, "choices", None) or []
+            if not choices:
+                raise LLMProviderError(
+                    f"Empty choices returned from LLM provider {self.provider}."
+                )
+            first_message = getattr(choices[0], "message", None)
+            raw_content = (
+                getattr(first_message, "content", None)
+                if first_message is not None
+                else None
+            )
+            content = str(raw_content or "")
+            usage_obj = getattr(response, "usage", None)
             usage = {
-                "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),
-                "completion_tokens": getattr(response.usage, "completion_tokens", 0),
-                "total_tokens": getattr(response.usage, "total_tokens", 0),
+                "prompt_tokens": int(
+                    (getattr(usage_obj, "prompt_tokens", 0) if usage_obj else 0) or 0
+                ),
+                "completion_tokens": int(
+                    (getattr(usage_obj, "completion_tokens", 0) if usage_obj else 0)
+                    or 0
+                ),
+                "total_tokens": int(
+                    (getattr(usage_obj, "total_tokens", 0) if usage_obj else 0) or 0
+                ),
             }
 
             return LLMResponse(
@@ -112,6 +131,8 @@ class LiteLLMProvider(BaseLLMProvider):
             raise LLMProviderError(
                 "Desculpe, não consegui conectar ao provedor de IA no momento. Verifique sua conexão com a internet."
             ) from e
+        except LLMProviderError:
+            raise
         except Exception as e:
             logger.error(f"LiteLLM error: {e}")
             raise LLMProviderError(
@@ -197,6 +218,8 @@ class LiteLLMProvider(BaseLLMProvider):
             raise LLMProviderError(
                 "Desculpe, não consegui conectar ao provedor de IA no momento. Verifique sua conexão com a internet."
             ) from e
+        except LLMProviderError:
+            raise
         except Exception as e:
             logger.error(f"LiteLLM streaming error: {e}")
             raise LLMProviderError(
@@ -237,6 +260,8 @@ class LiteLLMProvider(BaseLLMProvider):
                 **kwargs,
             )
             return True
+        except LLMProviderError:
+            raise
         except Exception as e:
             logger.error(f"Active connection test failed for {self.provider}: {e}")
             return False

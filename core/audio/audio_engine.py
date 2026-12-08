@@ -11,7 +11,13 @@ import openwakeword
 import pyaudio
 from openwakeword.model import Model
 
-from core.audio.portaudio_lock import create_pyaudio, terminate_pyaudio
+from core.audio.portaudio_lock import (
+    close_pyaudio_stream,
+    create_pyaudio,
+    enumerate_pyaudio_devices,
+    open_pyaudio_stream,
+    terminate_pyaudio,
+)
 from core.infra.config import config as global_config
 from core.infra.logger_config import logger
 from core.shared.paths import get_app_root
@@ -116,10 +122,8 @@ def get_input_devices() -> list[tuple[int, str]]:
     pa = None
     try:
         pa = create_pyaudio()
-        device_count = pa.get_device_count()
-        for i in range(device_count):
+        for i, info in enumerate_pyaudio_devices(pa):
             try:
-                info = pa.get_device_info_by_index(i)
                 if int(info.get("maxInputChannels", 0)) > 0:
                     raw_name = str(info.get("name", ""))
                     name = _clean_device_name(raw_name)
@@ -170,7 +174,7 @@ def get_audio_stream(
         stream_kwargs["input_device_index"] = int(device_index)
 
     try:
-        stream = pa.open(**stream_kwargs)
+        stream = open_pyaudio_stream(pa, **stream_kwargs)
     except Exception as e:
         if device_index is not None:
             logger.warning(
@@ -179,7 +183,7 @@ def get_audio_stream(
             )
             stream_kwargs.pop("input_device_index", None)
             try:
-                stream = pa.open(**stream_kwargs)
+                stream = open_pyaudio_stream(pa, **stream_kwargs)
             except Exception:
                 try:
                     terminate_pyaudio(pa)
@@ -268,14 +272,16 @@ def safe_reset_audio(
 ) -> tuple[pyaudio.PyAudio | None, pyaudio.Stream | None]:
     """Deep cleanup and re-initialization of the PyAudio engine."""
     logger.info("Performing hard reset of the audio engine...")
-    try:
-        if stream:
-            stream.stop_stream()
-            stream.close()
-        if pa:
+    if stream is not None:
+        try:
+            close_pyaudio_stream(stream)
+        except Exception as e:
+            logger.error(f"Error closing audio stream during cleanup: {e}")
+    if pa is not None:
+        try:
             terminate_pyaudio(pa)
-    except Exception as e:
-        logger.error(f"Error during audio cleanup: {e}")
+        except Exception as e:
+            logger.error(f"Error terminating PyAudio during cleanup: {e}")
 
     time.sleep(1.0)  # Grace period for OS to release resources
     return try_open_audio_stream(config)

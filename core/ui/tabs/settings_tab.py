@@ -1,4 +1,6 @@
+import json
 import re
+import shutil
 import threading
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,7 @@ from qfluentwidgets import (
     CaptionLabel,
     ComboBox,
     FluentIcon,
+    MessageBox,
     PasswordLineEdit,
     PrimaryPushButton,
     ProgressBar,
@@ -64,9 +67,15 @@ from core.infra.logger_config import logger
 from core.infra.presets import detect_recommended_preset, get_system_hardware_info
 from core.infra.update_preferences import UpdatePreferenceManager
 from core.infra.updater import ReleaseInfo, UpdateManager
+from core.media.providers.spotify import DEFAULT_PLAYLISTS_CATALOG, SpotifyProvider
 from core.runtime.state import JarvisState, state_manager
 from core.shared.constants import DEFAULT_PROVIDER
-from core.shared.paths import get_app_version, get_user_config_path
+from core.shared.paths import (
+    get_app_root,
+    get_app_version,
+    get_user_config_path,
+    get_user_data_dir,
+)
 from core.shared.utils import is_autostart_enabled_check, manage_autostart
 from core.ui.feedback import (
     format_proactivity_label,
@@ -193,6 +202,7 @@ class SettingsTab(QWidget):
 
     autostart_toggled = Signal(bool)
     provider_changed = Signal(str)
+    command_palette_hotkey_changed = Signal(str)
     restart_requested = Signal()
     update_restart_requested = Signal(Path)
     update_checked = Signal(object)
@@ -283,20 +293,26 @@ class SettingsTab(QWidget):
 
         main_layout.addWidget(header_widget)
 
-        # Sub-navigation bar (3 clickable sub-tabs without horizontal clutter)
+        # Sub-navigation bar (5 concise hybrid sub-tabs fitting cleanly in 640px)
         self.sub_pivot = SegmentedWidget(self)
         self.sub_stack = QStackedWidget(self)
 
         self.pane_ui_voice = QWidget(self)
+        self.pane_voice = QWidget(self)
         self.pane_ai_keys = QWidget(self)
+        self.pane_tools_media = QWidget(self)
         self.pane_sys_upd = QWidget(self)
 
         self._build_pane_ui_voice()
+        self._build_pane_voice()
         self._build_pane_ai_keys()
+        self._build_pane_tools_media()
         self._build_pane_sys_upd()
 
-        self._add_sub_tab(self.pane_ui_voice, "ui_voice", "🖥️ Tela & Voz")
-        self._add_sub_tab(self.pane_ai_keys, "ai_keys", "🧠 IA & Ferramentas")
+        self._add_sub_tab(self.pane_ui_voice, "ui_voice", "🖥️ Tela")
+        self._add_sub_tab(self.pane_voice, "voice_audio", "🎙️ Voz")
+        self._add_sub_tab(self.pane_ai_keys, "ai_keys", "🧠 IA")
+        self._add_sub_tab(self.pane_tools_media, "tools_media", "🧩 Mídia/Tools")
         self._add_sub_tab(self.pane_sys_upd, "sys_upd", "🔄 Sistema")
 
         self.sub_pivot.setCurrentItem("ui_voice")
@@ -618,7 +634,81 @@ class SettingsTab(QWidget):
 
         layout.addWidget(keys_card)
 
-        # Card 2.5: Microphone & Wake Word Sensitivity
+        # Card 4: Security & Fullscreen Toggles (Uniform Switch Alignment)
+        sec_card = SimpleCardWidget(scroll_content)
+        self._style_card(sec_card)
+        sec_layout = QVBoxLayout(sec_card)
+        sec_layout.setContentsMargins(16, 12, 16, 12)
+        sec_layout.setSpacing(10)
+
+        sec_title = StrongBodyLabel("🛡️ Segurança & Tela Cheia", sec_card)
+        sec_layout.addWidget(sec_title)
+
+        # Fullscreen Auto-Suspend Switch
+        fs_row = QHBoxLayout()
+        fs_row.addWidget(
+            BodyLabel("Suspender automaticamente em Jogos / Tela Cheia:", sec_card),
+            1,
+        )
+        self.fullscreen_suspend_switch = SwitchButton(sec_card)
+        self.fullscreen_suspend_switch.setOnText("Ativo")
+        self.fullscreen_suspend_switch.setOffText("Inativo")
+        self.fullscreen_suspend_switch.setFixedWidth(102)
+        self.fullscreen_suspend_switch.setChecked(
+            bool(
+                config.get("voice_activation", {})
+                .get("auto_suspend", {})
+                .get("fullscreen", True)
+            )
+        )
+        self.fullscreen_suspend_switch.checkedChanged.connect(
+            self._on_fullscreen_suspend_toggled
+        )
+        fs_row.addWidget(self.fullscreen_suspend_switch)
+        sec_layout.addLayout(fs_row)
+
+        # Dry-Run Risk Confirmation Switch
+        dry_row = QHBoxLayout()
+        dry_row.addWidget(
+            BodyLabel("Pedir confirmação na tela para ações de risco:", sec_card),
+            1,
+        )
+        self.dry_run_switch = SwitchButton(sec_card)
+        self.dry_run_switch.setOnText("Ativo")
+        self.dry_run_switch.setOffText("Inativo")
+        self.dry_run_switch.setFixedWidth(102)
+        self.dry_run_switch.setChecked(
+            bool(config.get("dry_run", {}).get("enabled", True))
+        )
+        self.dry_run_switch.checkedChanged.connect(self._on_dry_run_toggled)
+        dry_row.addWidget(self.dry_run_switch)
+        sec_layout.addLayout(dry_row)
+
+        layout.addWidget(sec_card)
+
+        scroll.setWidget(scroll_content)
+        pane_layout.addWidget(scroll)
+
+    # ------------------------------------------------------------------
+    # Sub-Tab 2: 🎙️ Voice & Audio (Mic, Neural TTS Voices, Audio Cues)
+    # ------------------------------------------------------------------
+    def _build_pane_voice(self) -> None:
+        pane_layout = QVBoxLayout(self.pane_voice)
+        pane_layout.setContentsMargins(0, 0, 0, 0)
+
+        scroll = SmoothScrollArea(self.pane_voice)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        scroll_content = QWidget()
+        layout = QVBoxLayout(scroll_content)
+        layout.setContentsMargins(0, 2, 8, 8)
+        layout.setSpacing(10)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        # Card 1: Microphone & Wake Word Sensitivity
         mic_card = SimpleCardWidget(scroll_content)
         self._style_card(mic_card)
         mic_layout = QVBoxLayout(mic_card)
@@ -740,7 +830,7 @@ class SettingsTab(QWidget):
         mic_layout.addLayout(mic_btns_row)
         layout.addWidget(mic_card)
 
-        # Card 2.8: Assistant Voice & Downloadable Neural Voice Packs
+        # Card 2: Assistant Voice & Downloadable Neural Voice Packs
         voice_card = SimpleCardWidget(scroll_content)
         self._style_card(voice_card)
         voice_layout = QVBoxLayout(voice_card)
@@ -869,23 +959,22 @@ class SettingsTab(QWidget):
         self._refresh_voice_selector_ui()
         self.voice_combo.currentIndexChanged.connect(self._on_voice_selection_changed)
 
-        # Card 3: Behavior Toggles (Uniform Switch Alignment)
-        beh_card = SimpleCardWidget(scroll_content)
-        self._style_card(beh_card)
-        beh_layout = QVBoxLayout(beh_card)
-        beh_layout.setContentsMargins(16, 12, 16, 12)
-        beh_layout.setSpacing(10)
+        # Card 3: Sound Feedback
+        sound_card = SimpleCardWidget(scroll_content)
+        self._style_card(sound_card)
+        sound_layout = QVBoxLayout(sound_card)
+        sound_layout.setContentsMargins(16, 12, 16, 12)
+        sound_layout.setSpacing(10)
 
-        beh_title = StrongBodyLabel("🎙️ Voz & Comportamento", beh_card)
-        beh_layout.addWidget(beh_title)
+        sound_title = StrongBodyLabel("🔊 Feedback Sonoro", sound_card)
+        sound_layout.addWidget(sound_title)
 
-        # Audio Cues Switch
         cues_row = QHBoxLayout()
         cues_row.addWidget(
-            BodyLabel("Efeitos Sonoros (Beeps ao ativar/concluir):", beh_card),
+            BodyLabel("Efeitos Sonoros (Beeps ao ativar/concluir):", sound_card),
             1,
         )
-        self.audio_cues_switch = SwitchButton(beh_card)
+        self.audio_cues_switch = SwitchButton(sound_card)
         self.audio_cues_switch.setOnText("Ativo")
         self.audio_cues_switch.setOffText("Inativo")
         self.audio_cues_switch.setFixedWidth(102)
@@ -894,55 +983,15 @@ class SettingsTab(QWidget):
         )
         self.audio_cues_switch.checkedChanged.connect(self._on_audio_cues_toggled)
         cues_row.addWidget(self.audio_cues_switch)
-        beh_layout.addLayout(cues_row)
+        sound_layout.addLayout(cues_row)
 
-        # Fullscreen Auto-Suspend Switch
-        fs_row = QHBoxLayout()
-        fs_row.addWidget(
-            BodyLabel("Suspender automaticamente em Jogos / Tela Cheia:", beh_card),
-            1,
-        )
-        self.fullscreen_suspend_switch = SwitchButton(beh_card)
-        self.fullscreen_suspend_switch.setOnText("Ativo")
-        self.fullscreen_suspend_switch.setOffText("Inativo")
-        self.fullscreen_suspend_switch.setFixedWidth(102)
-        self.fullscreen_suspend_switch.setChecked(
-            bool(
-                config.get("voice_activation", {})
-                .get("auto_suspend", {})
-                .get("fullscreen", True)
-            )
-        )
-        self.fullscreen_suspend_switch.checkedChanged.connect(
-            self._on_fullscreen_suspend_toggled
-        )
-        fs_row.addWidget(self.fullscreen_suspend_switch)
-        beh_layout.addLayout(fs_row)
-
-        # Dry-Run Risk Confirmation Switch
-        dry_row = QHBoxLayout()
-        dry_row.addWidget(
-            BodyLabel("Pedir confirmação na tela para ações de risco:", beh_card),
-            1,
-        )
-        self.dry_run_switch = SwitchButton(beh_card)
-        self.dry_run_switch.setOnText("Ativo")
-        self.dry_run_switch.setOffText("Inativo")
-        self.dry_run_switch.setFixedWidth(102)
-        self.dry_run_switch.setChecked(
-            bool(config.get("dry_run", {}).get("enabled", True))
-        )
-        self.dry_run_switch.checkedChanged.connect(self._on_dry_run_toggled)
-        dry_row.addWidget(self.dry_run_switch)
-        beh_layout.addLayout(dry_row)
-
-        layout.addWidget(beh_card)
+        layout.addWidget(sound_card)
 
         scroll.setWidget(scroll_content)
         pane_layout.addWidget(scroll)
 
     # ------------------------------------------------------------------
-    # Sub-Tab 2: 🧠 AI & Tools (API Keys, Proactivity, Response Phrase, Web Search, Weather)
+    # Sub-Tab 3: 🧠 AI & Keys (API Keys, Proactivity, Response Phrases)
     # ------------------------------------------------------------------
     def _build_pane_ai_keys(self) -> None:
         pane_layout = QVBoxLayout(self.pane_ai_keys)
@@ -1054,13 +1103,14 @@ class SettingsTab(QWidget):
         ai_layout.setContentsMargins(16, 14, 16, 14)
         ai_layout.setSpacing(10)
 
-        ai_title = StrongBodyLabel("🤖 Personalidade & Ferramentas da IA", ai_card)
+        ai_title = StrongBodyLabel("🤖 Personalidade & Frases da IA", ai_card)
         ai_layout.addWidget(ai_title)
 
         ai_desc = CaptionLabel(
-            "Ajuste a postura do assistente, frase de resposta, buscador na web e localização.",
+            "Ajuste o nível de proatividade e as frases de resposta do assistente.",
             ai_card,
         )
+        ai_desc.setWordWrap(True)
         ai_desc.setStyleSheet("color: #82828e;")
         ai_layout.addWidget(ai_desc)
 
@@ -1214,14 +1264,65 @@ class SettingsTab(QWidget):
         nu_row.addWidget(self.preview_nu_btn)
         ai_layout.addLayout(nu_row)
 
+        # Save AI preferences button
+        save_ai_row = QHBoxLayout()
+        save_ai_row.addStretch(1)
+        self.save_ai_btn = PrimaryPushButton("Salvar Preferências da IA", ai_card)
+        self.save_ai_btn.setFixedWidth(195)
+        self.save_ai_btn.clicked.connect(self._save_ai_preferences)
+        save_ai_row.addWidget(self.save_ai_btn)
+        ai_layout.addLayout(save_ai_row)
+
+        layout.addWidget(ai_card)
+
+        scroll.setWidget(scroll_content)
+        pane_layout.addWidget(scroll)
+
+    # ------------------------------------------------------------------
+    # Sub-Tab 4: 🧩 Tools & Media (Web Search, Weather, Notes, Calendar, Spotify Playlists)
+    # ------------------------------------------------------------------
+    def _build_pane_tools_media(self) -> None:
+        pane_layout = QVBoxLayout(self.pane_tools_media)
+        pane_layout.setContentsMargins(0, 0, 0, 0)
+
+        scroll = SmoothScrollArea(self.pane_tools_media)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        scroll_content = QWidget()
+        layout = QVBoxLayout(scroll_content)
+        layout.setContentsMargins(0, 2, 8, 8)
+        layout.setSpacing(10)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        # Card 1: Tools & Integrations
+        tools_card = SimpleCardWidget(scroll_content)
+        self._style_card(tools_card)
+        tools_layout = QVBoxLayout(tools_card)
+        tools_layout.setContentsMargins(16, 14, 16, 14)
+        tools_layout.setSpacing(10)
+
+        tools_title = StrongBodyLabel("🌐 Ferramentas & Integrações", tools_card)
+        tools_layout.addWidget(tools_title)
+
+        tools_desc = CaptionLabel(
+            "Configure o provedor de busca na web, cidade padrão do clima, cofre de notas e agenda.",
+            tools_card,
+        )
+        tools_desc.setWordWrap(True)
+        tools_desc.setStyleSheet("color: #82828e;")
+        tools_layout.addWidget(tools_desc)
+
         # Web search provider row
         ws_row = QHBoxLayout()
         ws_row.setSpacing(8)
-        ws_lbl = BodyLabel("Buscador Web:", ai_card)
+        ws_lbl = BodyLabel("Buscador Web:", tools_card)
         ws_lbl.setFixedWidth(155)
         ws_row.addWidget(ws_lbl)
 
-        self.web_search_combo = ComboBox(ai_card)
+        self.web_search_combo = ComboBox(tools_card)
         self.web_search_options = ["duckduckgo", "tavily"]
         self.web_search_combo.addItems(
             [
@@ -1234,16 +1335,16 @@ class SettingsTab(QWidget):
         )
         self.web_search_combo.setCurrentIndex(1 if cur_ws == "tavily" else 0)
         ws_row.addWidget(self.web_search_combo, 1)
-        ai_layout.addLayout(ws_row)
+        tools_layout.addLayout(ws_row)
 
         # Default Weather Location row
         loc_row = QHBoxLayout()
         loc_row.setSpacing(8)
-        loc_lbl = BodyLabel("Cidade Padrão (Clima):", ai_card)
+        loc_lbl = BodyLabel("Cidade Padrão (Clima):", tools_card)
         loc_lbl.setFixedWidth(155)
         loc_row.addWidget(loc_lbl)
 
-        self.city_input = FluentLineEdit(ai_card)
+        self.city_input = FluentLineEdit(tools_card)
         self.city_input.setPlaceholderText("Ex: São Paulo, Itamonte, Curitiba...")
         self.city_input.setClearButtonEnabled(True)
         cur_city = (
@@ -1251,31 +1352,31 @@ class SettingsTab(QWidget):
         )
         self.city_input.setText(str(cur_city))
         loc_row.addWidget(self.city_input, 1)
-        ai_layout.addLayout(loc_row)
+        tools_layout.addLayout(loc_row)
 
         # Markdown / Obsidian notes folder row
         notes_row = QHBoxLayout()
         notes_row.setSpacing(8)
-        notes_lbl = BodyLabel("Notas (Cofre Obsidian):", ai_card)
+        notes_lbl = BodyLabel("Notas (Cofre Obsidian):", tools_card)
         notes_lbl.setFixedWidth(155)
         notes_row.addWidget(notes_lbl)
 
-        self.notes_dir_input = FluentLineEdit(ai_card)
+        self.notes_dir_input = FluentLineEdit(tools_card)
         self.notes_dir_input.setPlaceholderText("Caminho da pasta ou cofre (Opcional)")
         self.notes_dir_input.setClearButtonEnabled(True)
         cur_notes_dir = config.get("tools", {}).get("notes", {}).get("markdown_dir", "")
         self.notes_dir_input.setText(str(cur_notes_dir))
         notes_row.addWidget(self.notes_dir_input, 1)
-        ai_layout.addLayout(notes_row)
+        tools_layout.addLayout(notes_row)
 
         # Calendar ICS link row
         cal_row = QHBoxLayout()
         cal_row.setSpacing(8)
-        cal_lbl = BodyLabel("Agenda (Link .ics):", ai_card)
+        cal_lbl = BodyLabel("Agenda (Link .ics):", tools_card)
         cal_lbl.setFixedWidth(155)
         cal_row.addWidget(cal_lbl)
 
-        self.calendar_url_input = FluentLineEdit(ai_card)
+        self.calendar_url_input = FluentLineEdit(tools_card)
         self.calendar_url_input.setPlaceholderText(
             "URL privada .ics (Google/Outlook, Opcional)"
         )
@@ -1283,24 +1384,72 @@ class SettingsTab(QWidget):
         cur_cal = config.get("tools", {}).get("calendar", {}).get("ics_url", "")
         self.calendar_url_input.setText(str(cur_cal))
         cal_row.addWidget(self.calendar_url_input, 1)
-        ai_layout.addLayout(cal_row)
+        tools_layout.addLayout(cal_row)
 
-        # Save AI preferences button (also aliases save_city_btn for backwards compatibility)
-        save_ai_row = QHBoxLayout()
-        save_ai_row.addStretch(1)
-        self.save_city_btn = PrimaryPushButton("Salvar Preferências da IA", ai_card)
-        self.save_city_btn.setFixedWidth(190)
+        # Save tools preferences button (keeps save_city_btn attribute for compatibility)
+        save_tools_row = QHBoxLayout()
+        save_tools_row.addStretch(1)
+        self.save_city_btn = PrimaryPushButton("Salvar Ferramentas", tools_card)
+        self.save_city_btn.setFixedWidth(180)
         self.save_city_btn.clicked.connect(self._save_ai_preferences)
-        save_ai_row.addWidget(self.save_city_btn)
-        ai_layout.addLayout(save_ai_row)
+        save_tools_row.addWidget(self.save_city_btn)
+        tools_layout.addLayout(save_tools_row)
 
-        layout.addWidget(ai_card)
+        layout.addWidget(tools_card)
+
+        # Card 2: Media & Spotify Playlists
+        media_card = SimpleCardWidget(scroll_content)
+        self._style_card(media_card)
+        media_layout = QVBoxLayout(media_card)
+        media_layout.setContentsMargins(16, 14, 16, 14)
+        media_layout.setSpacing(10)
+
+        media_title = StrongBodyLabel(
+            "🎵 Mídia & Spotify (Playlists Personalizadas)", media_card
+        )
+        media_layout.addWidget(media_title)
+
+        media_desc = CaptionLabel(
+            "O catálogo de playlists por humor e palavras-chave usadas pelo comando de música é carregado do arquivo playlists.json.",
+            media_card,
+        )
+        media_desc.setWordWrap(True)
+        media_desc.setStyleSheet("color: #82828e;")
+        media_layout.addWidget(media_desc)
+
+        self.playlists_path_lbl = CaptionLabel(
+            str(get_user_data_dir() / "media" / "playlists.json"),
+            media_card,
+        )
+        self.playlists_path_lbl.setWordWrap(True)
+        self.playlists_path_lbl.setStyleSheet("color: #9da3b4;")
+        media_layout.addWidget(self.playlists_path_lbl)
+
+        media_btns_row = QHBoxLayout()
+        media_btns_row.setSpacing(8)
+
+        self.edit_playlists_btn = PrimaryPushButton("Editar playlists.json", media_card)
+        self.edit_playlists_btn.clicked.connect(self._open_playlists_file)
+        media_btns_row.addWidget(self.edit_playlists_btn)
+
+        self.open_playlists_folder_btn = PushButton("Abrir pasta", media_card)
+        self.open_playlists_folder_btn.clicked.connect(self._open_playlists_folder)
+        media_btns_row.addWidget(self.open_playlists_folder_btn)
+
+        self.restore_playlists_btn = PushButton("Restaurar padrão", media_card)
+        self.restore_playlists_btn.clicked.connect(self._restore_default_playlists)
+        media_btns_row.addWidget(self.restore_playlists_btn)
+
+        media_btns_row.addStretch(1)
+        media_layout.addLayout(media_btns_row)
+
+        layout.addWidget(media_card)
 
         scroll.setWidget(scroll_content)
         pane_layout.addWidget(scroll)
 
     # ------------------------------------------------------------------
-    # Sub-Tab 3: 🔄 System (Performance Profile, Autostart, Updates)
+    # Sub-Tab 5: 🔄 System (Performance Profile, Autostart, Updates)
     # ------------------------------------------------------------------
     def _build_pane_sys_upd(self) -> None:
         pane_layout = QVBoxLayout(self.pane_sys_upd)
@@ -1538,19 +1687,7 @@ class SettingsTab(QWidget):
         except Exception as e:
             logger.warning(f"Could not persist shortcuts to yaml: {e}")
 
-        try:
-            win = self.window()
-            if hasattr(win, "parent"):
-                parent = win.parent()
-                update_fn = (
-                    getattr(parent, "update_command_palette_hotkey", None)
-                    if parent is not None
-                    else None
-                )
-                if callable(update_fn):
-                    update_fn(cp_key)
-        except Exception as e:
-            logger.debug(f"Could not update app_controller hotkey: {e}")
+        self.command_palette_hotkey_changed.emit(cp_key)
 
         show_success(
             "Atalhos salvos",
@@ -1869,6 +2006,22 @@ class SettingsTab(QWidget):
             logger.warning(f"Could not persist auto_suspend.fullscreen: {e}")
 
     def _on_dry_run_toggled(self, checked: bool) -> None:
+        if not checked:
+            dialog = MessageBox(
+                "Desativar confirmações de risco?",
+                "Sem essa proteção, comandos de terminal, alterações de arquivos e "
+                "commits poderão ser executados automaticamente sem pedir sua "
+                "confirmação prévia.\n\nTem certeza que deseja desativar?",
+                self.window(),
+            )
+            dialog.yesButton.setText("Desativar mesmo assim")
+            dialog.cancelButton.setText("Manter ativo")
+            if not dialog.exec():
+                self.dry_run_switch.blockSignals(True)
+                self.dry_run_switch.setChecked(True)
+                self.dry_run_switch.blockSignals(False)
+                return
+
         config.setdefault("dry_run", {})["enabled"] = checked
         try:
             update_yaml_bool_setting("dry_run", "enabled", checked)
@@ -1928,6 +2081,91 @@ class SettingsTab(QWidget):
             show_error(
                 "Erro ao abrir pasta",
                 f"Não foi possível abrir a pasta: {e}",
+                parent=self.window(),
+            )
+
+    def _get_playlists_path(self) -> Path:
+        """Ensures and returns the active mutable playlists.json path."""
+        target_path = get_user_data_dir() / "media" / "playlists.json"
+        seed_path = get_app_root() / "data" / "media" / "playlists.json"
+        SpotifyProvider._ensure_playlists_file(target_path, seed_path=seed_path)
+        return target_path
+
+    def _open_playlists_file(self) -> None:
+        """Opens the active playlists.json file in the default text editor."""
+        try:
+            playlists_path = self._get_playlists_path()
+            self.playlists_path_lbl.setText(str(playlists_path))
+            if playlists_path.exists():
+                QDesktopServices.openUrl(
+                    QUrl.fromLocalFile(str(playlists_path.resolve()))
+                )
+                logger.info(f"Opening playlists file: {playlists_path}")
+            else:
+                show_warning(
+                    "Arquivo não encontrado",
+                    f"O arquivo {playlists_path.name} não foi encontrado.",
+                    parent=self.window(),
+                )
+        except Exception as e:
+            logger.error(f"Failed to open playlists file: {e}")
+            show_error(
+                "Erro ao abrir arquivo",
+                f"Não foi possível abrir o arquivo: {e}",
+                parent=self.window(),
+            )
+
+    def _open_playlists_folder(self) -> None:
+        """Opens the folder containing playlists.json in Windows Explorer."""
+        try:
+            folder = self._get_playlists_path().parent.resolve()
+            folder.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+            logger.info(f"Opening playlists folder: {folder}")
+        except Exception as e:
+            logger.error(f"Failed to open playlists folder: {e}")
+            show_error(
+                "Erro ao abrir pasta",
+                f"Não foi possível abrir a pasta: {e}",
+                parent=self.window(),
+            )
+
+    def _restore_default_playlists(self) -> None:
+        """Restores playlists.json to the bundled seed or default catalog after confirmation."""
+        dialog = MessageBox(
+            "Restaurar playlists padrão?",
+            "Isso substituirá seu arquivo playlists.json pelo catálogo oficial do "
+            "Jarvis. Suas personalizações serão perdidas.\n\nDeseja continuar?",
+            self.window(),
+        )
+        dialog.yesButton.setText("Restaurar")
+        dialog.cancelButton.setText("Cancelar")
+        if not dialog.exec():
+            return
+
+        try:
+            target_path = get_user_data_dir() / "media" / "playlists.json"
+            seed_path = get_app_root() / "data" / "media" / "playlists.json"
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            if seed_path.exists() and seed_path.resolve() != target_path.resolve():
+                shutil.copy2(seed_path, target_path)
+            else:
+                with open(target_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        DEFAULT_PLAYLISTS_CATALOG, f, ensure_ascii=False, indent=2
+                    )
+            self.playlists_path_lbl.setText(str(target_path))
+            logger.info(f"Restored default playlists catalog to: {target_path}")
+            show_success(
+                "Playlists restauradas",
+                "O arquivo playlists.json voltou ao catálogo padrão.",
+                parent=self.window(),
+            )
+        except Exception as e:
+            logger.error(f"Failed to restore default playlists: {e}")
+            show_error(
+                "Erro ao restaurar playlists",
+                f"Não foi possível restaurar o catálogo padrão: {e}",
                 parent=self.window(),
             )
 

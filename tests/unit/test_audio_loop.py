@@ -56,7 +56,7 @@ def test_audio_loop_manager_read_frame_reset_on_error(mock_reset, base_component
 
     assert pcm is None
     assert rms == 0.0
-    mock_reset.assert_called_once_with(pa, stream)
+    mock_reset.assert_called_once_with(pa, stream, config=config)
     assert manager.pa == new_pa
     assert manager.stream == new_stream
     assert dispatcher.audio_stream == new_stream
@@ -79,7 +79,7 @@ def test_audio_loop_manager_self_healing_dead_silence(mock_reset, base_component
     healing_triggered = manager.check_dead_silence(0.0, model)
     assert healing_triggered is True
 
-    mock_reset.assert_called_once_with(pa, stream)
+    mock_reset.assert_called_once_with(pa, stream, config=config)
     model.reset.assert_called_once()
     assert manager.consecutive_zero_rms == 0
 

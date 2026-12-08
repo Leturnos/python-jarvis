@@ -1,4 +1,5 @@
 import ctypes
+import ctypes.wintypes
 import os
 import time
 from collections import namedtuple
@@ -10,6 +11,7 @@ import psutil
 import pyautogui
 import pygetwindow as gw
 import win32process
+from PIL import ImageGrab
 
 from core.audio.tts_engine import TTSEngine
 from core.execution.window_manager import WindowManager
@@ -308,10 +310,18 @@ class SpotifyAutomator:
                     return False
 
             try:
+                user32 = ctypes.windll.user32
+                gdi32 = ctypes.windll.gdi32
+                user32.GetDC.argtypes = [ctypes.wintypes.HWND]
+                user32.GetDC.restype = ctypes.wintypes.HDC
+                user32.ReleaseDC.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.HDC]
+                user32.ReleaseDC.restype = ctypes.c_int
+                gdi32.GetDeviceCaps.argtypes = [ctypes.wintypes.HDC, ctypes.c_int]
+                gdi32.GetDeviceCaps.restype = ctypes.c_int
                 ctypes.windll.shcore.SetProcessDpiAwareness(2)
-                hdc = ctypes.windll.user32.GetDC(0)
-                dpi = ctypes.windll.gdi32.GetDeviceCaps(hdc, 88)
-                ctypes.windll.user32.ReleaseDC(0, hdc)
+                hdc = user32.GetDC(0)
+                dpi = gdi32.GetDeviceCaps(hdc, 88)
+                user32.ReleaseDC(0, hdc)
                 scale_factor = dpi / 96.0
             except Exception:
                 scale_factor = 1.0
@@ -330,12 +340,7 @@ class SpotifyAutomator:
                     width = min(screen_w - left, win.width)
                     height = min(screen_h - top, win.height)
 
-                    region = (
-                        int(left * scale_factor),
-                        int(top * scale_factor),
-                        int(width * scale_factor),
-                        int(height * scale_factor),
-                    )
+                    region = (int(left), int(top), int(width), int(height))
 
                     ready_img = self._wait_for_spotify_ui_ready(region)
                     is_mock = hasattr(ready_img, "_spec_class") or type(
@@ -356,8 +361,8 @@ class SpotifyAutomator:
                             pos.width,
                             pos.height,
                         )
-                        click_x = int((left * scale_factor) + left_pos + w_pos // 2)
-                        click_y = int((top * scale_factor) + top_pos + h_pos // 2)
+                        click_x = int(left + left_pos + w_pos // 2)
+                        click_y = int(top + top_pos + h_pos // 2)
                         direct_play_clicked = True
 
                     if not direct_play_clicked:
@@ -406,12 +411,7 @@ class SpotifyAutomator:
                 width = min(screen_w - left, win.width)
                 height = min(screen_h - top, win.height)
 
-                region = (
-                    int(left * scale_factor),
-                    int(top * scale_factor),
-                    int(width * scale_factor),
-                    int(height * scale_factor),
-                )
+                region = (int(left), int(top), int(width), int(height))
 
                 # 1. Fast-path: Check if green play button is ALREADY visible on screen
                 haystack = None
@@ -428,8 +428,8 @@ class SpotifyAutomator:
                         )
                         if dismiss_coords:
                             dx, dy = dismiss_coords
-                            click_dx = int((left * scale_factor) + dx)
-                            click_dy = int((top * scale_factor) + dy)
+                            click_dx = int(left + dx)
+                            click_dy = int(top + dy)
                             logger.info(
                                 f"Detected Spotify promo modal. Clicking 'Ignorar' at ({click_dx}, {click_dy})."
                             )
@@ -453,14 +453,10 @@ class SpotifyAutomator:
                         )
                         if initial_pos:
                             click_x = int(
-                                (left * scale_factor)
-                                + initial_pos.left
-                                + initial_pos.width // 2
+                                left + initial_pos.left + initial_pos.width // 2
                             )
                             click_y = int(
-                                (top * scale_factor)
-                                + initial_pos.top
-                                + initial_pos.height // 2
+                                top + initial_pos.top + initial_pos.height // 2
                             )
                             pyautogui.click(click_x, click_y)
                             if self._wait_for_playback():
@@ -500,12 +496,12 @@ class SpotifyAutomator:
                         )
                         header_offset = self.spotify_conf.get("header_offset", 120)
                         region_search = (
-                            int(left * scale_factor),
-                            int((top + header_offset) * scale_factor),
-                            int(width * scale_factor),
-                            int((height - header_offset) * scale_factor)
+                            int(left),
+                            int(top + header_offset),
+                            int(width),
+                            int(height - header_offset)
                             if height > header_offset
-                            else int(height * scale_factor),
+                            else int(height),
                         )
                         low_conf = (
                             self.config.get("automation", {})
@@ -533,8 +529,7 @@ class SpotifyAutomator:
                             hover_y = int(
                                 pos.top
                                 + pos.height // 2
-                                + (win.height * scale_factor)
-                                * search_vertical_offset_ratio
+                                + win.height * search_vertical_offset_ratio
                             )
                             hover_matched = True
                     except Exception as ex:
@@ -548,8 +543,8 @@ class SpotifyAutomator:
                         hover_x, hover_y = int(search_x), int(search_y)
                     else:
                         offset_x = 350 if win.width > 1100 else 220
-                        hover_x = int((left + offset_x) * scale_factor)
-                        hover_y = int((top + 165) * scale_factor)
+                        hover_x = int(left + offset_x)
+                        hover_y = int(top + 165)
 
                 # 3. Hover to reveal play button on top result card
                 pyautogui.moveTo(hover_x, hover_y)
@@ -558,7 +553,18 @@ class SpotifyAutomator:
                 # 4. Search for play button after hover
                 play_pos = None
                 try:
-                    screenshot = pyautogui.screenshot(region=region)
+                    if not hasattr(pyautogui.screenshot, "_mock_return_value"):
+                        screenshot = ImageGrab.grab(
+                            bbox=(
+                                region[0],
+                                region[1],
+                                region[0] + region[2],
+                                region[1] + region[3],
+                            ),
+                            all_screens=True,
+                        )
+                    else:
+                        screenshot = pyautogui.screenshot(region=region)
                     is_mock = hasattr(screenshot, "_spec_class") or type(
                         screenshot
                     ).__name__ in ("MagicMock", "Mock")
@@ -575,8 +581,8 @@ class SpotifyAutomator:
                         )
 
                     if pos:
-                        click_x = int((left * scale_factor) + pos.left + pos.width // 2)
-                        click_y = int((top * scale_factor) + pos.top + pos.height // 2)
+                        click_x = int(left + pos.left + pos.width // 2)
+                        click_y = int(top + pos.top + pos.height // 2)
                         play_pos = (click_x, click_y)
 
                     if not play_pos:

@@ -307,7 +307,7 @@ def test_is_hotkey_pressed_fallback_keyboard(
     config = {
         "voice_activation": {
             "push_to_talk": {
-                "key": "f12",
+                "key": "print screen",
             }
         }
     }
@@ -318,7 +318,7 @@ def test_is_hotkey_pressed_fallback_keyboard(
     mock_keyboard.is_pressed.return_value = True
 
     assert am.is_hotkey_pressed() is True
-    mock_keyboard.is_pressed.assert_called_with("f12")
+    mock_keyboard.is_pressed.assert_called_with("print screen")
 
 
 @patch("core.activation.win32api")
@@ -330,7 +330,7 @@ def test_is_hotkey_pressed_fallback_keyboard_false(
     config = {
         "voice_activation": {
             "push_to_talk": {
-                "key": "f12",
+                "key": "print screen",
             }
         }
     }
@@ -386,3 +386,92 @@ def test_is_hotkey_pressed_ignores_altgr_for_ctrl_alt(
 
     mock_win32api.GetAsyncKeyState.side_effect = mock_genuine_ctrl_alt
     assert am.is_hotkey_pressed() is True
+
+
+def test_ptt_toggle_mode_keeps_listening_after_key_release_and_stops_on_second_press() -> (
+    None
+):
+    mgr = ActivationManager(
+        {
+            "voice_activation": {
+                "mode": "push_to_talk",
+                "push_to_talk": {"behavior": "toggle"},
+            }
+        }
+    )
+    assert (
+        mgr.evaluate(
+            ActivationContext(0.0, None, False, True, JarvisState.IDLE, 1.0)
+        ).action_type
+        == ActivationActionType.TRIGGER_PTT_START
+    )
+    assert (
+        mgr.evaluate(
+            ActivationContext(0.0, None, False, False, JarvisState.LISTENING, 1.2)
+        ).action_type
+        == ActivationActionType.NONE
+    )
+    assert (
+        mgr.evaluate(
+            ActivationContext(0.0, None, False, True, JarvisState.LISTENING, 2.0)
+        ).action_type
+        == ActivationActionType.TRIGGER_PTT_STOP
+    )
+
+
+def test_ptt_not_wedged_after_lock_screen_in_suspended() -> None:
+    mgr = ActivationManager({"voice_activation": {"mode": "hybrid"}})
+    mgr.is_ptt_active = True
+    mgr.evaluate(ActivationContext(0.0, None, False, False, JarvisState.SUSPENDED, 1.0))
+    assert mgr.is_ptt_active is False
+
+
+@patch("core.activation.win32api")
+def test_is_hotkey_pressed_supports_space_and_f12_via_vk_map(
+    mock_win32api: MagicMock,
+) -> None:
+    import win32con
+
+    am = ActivationManager(
+        {"voice_activation": {"push_to_talk": {"key": "ctrl+space"}}}
+    )
+    mock_win32api.GetAsyncKeyState.side_effect = lambda vk: (
+        0x8000 if vk in (win32con.VK_CONTROL, win32con.VK_SPACE) else 0
+    )
+    assert am.is_hotkey_pressed() is True
+
+    am.ptt_key = ""
+    assert am.is_hotkey_pressed() is False
+
+
+def test_ptt_toggle_recovers_after_vad_or_timeout_returns_to_idle() -> None:
+    mgr = ActivationManager(
+        {
+            "voice_activation": {
+                "mode": "push_to_talk",
+                "push_to_talk": {"behavior": "toggle"},
+            }
+        }
+    )
+    # 1. Start listening on first press
+    assert (
+        mgr.evaluate(
+            ActivationContext(0.0, None, False, True, JarvisState.IDLE, 1.0)
+        ).action_type
+        == ActivationActionType.TRIGGER_PTT_START
+    )
+    # 2. Release key in LISTENING
+    assert (
+        mgr.evaluate(
+            ActivationContext(0.0, None, False, False, JarvisState.LISTENING, 1.2)
+        ).action_type
+        == ActivationActionType.NONE
+    )
+    # 3. VAD silence/timeout returns controller to IDLE without TRIGGER_PTT_STOP;
+    #    pressing PTT again in IDLE must start a new session instead of being wedged.
+    assert (
+        mgr.evaluate(
+            ActivationContext(0.0, None, False, True, JarvisState.IDLE, 3.0)
+        ).action_type
+        == ActivationActionType.TRIGGER_PTT_START
+    )

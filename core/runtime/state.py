@@ -114,6 +114,7 @@ class StateManager:
             JarvisState.SLEEPING: [JarvisState.IDLE, JarvisState.LISTENING],
             JarvisState.SUSPENDED: [
                 JarvisState.IDLE,
+                JarvisState.LISTENING,
                 JarvisState.MUTED,
                 JarvisState.SLEEPING,
                 JarvisState.CALIBRATING,
@@ -183,20 +184,23 @@ class StateManager:
 
             self._state = new_state
             if context is not None:
-                self._context = context
+                self._context = context.copy()
             else:
                 self._context = {}
 
+            context_copy = self._context.copy()
+            callbacks_snapshot = list(self._callbacks)
+
             logger.info(
-                f"State Change: {old_state.name} -> {new_state.name} | Context: {self._context}"
+                f"State Change: {old_state.name} -> {new_state.name} | Context: {context_copy}"
             )
 
-            # Notify callbacks
-            for callback in self._callbacks:
-                try:
-                    callback(old_state, new_state, self._context)
-                except Exception as e:
-                    logger.error(f"Error in state callback: {e}")
+        # Notify callbacks outside self._lock to avoid deadlocks if a callback queries state
+        for callback in callbacks_snapshot:
+            try:
+                callback(old_state, new_state, context_copy)
+            except Exception as e:
+                logger.error(f"Error in state callback: {e}")
 
     def add_callback(
         self, callback: Callable[[JarvisState, JarvisState, dict[str, Any]], None]

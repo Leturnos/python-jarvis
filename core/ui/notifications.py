@@ -38,9 +38,11 @@ class NotificationBridge(QObject):
         self,
         tray_icon: QSystemTrayIcon | None = None,
         parent: QObject | None = None,
+        on_tray_click_setter: Callable[[Callable[[], None] | None], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._tray_icon: QSystemTrayIcon | None = tray_icon
+        self._on_tray_click_setter = on_tray_click_setter
         self._desktop_mgr = DesktopNotificationManager(self)
         self.notify_requested.connect(self._on_notify_requested)
 
@@ -51,6 +53,11 @@ class NotificationBridge(QObject):
         self._tray_icon = tray_icon
         if tray_icon is not None:
             tray_icon.destroyed.connect(self._on_tray_destroyed)
+
+    def set_tray_click_setter(
+        self, setter: Callable[[Callable[[], None] | None], None] | None
+    ) -> None:
+        self._on_tray_click_setter = setter
 
     def _on_tray_destroyed(self) -> None:
         self._tray_icon = None
@@ -96,6 +103,10 @@ class NotificationBridge(QObject):
                                 level.lower(), QSystemTrayIcon.MessageIcon.Information
                             )
                         )
+                        if self._on_tray_click_setter is not None:
+                            self._on_tray_click_setter(
+                                on_click if callable(on_click) else None
+                            )
                         self._tray_icon.showMessage(
                             title,
                             message,
@@ -124,6 +135,20 @@ class NotificationBridge(QObject):
 
 
 _notification_bridge: NotificationBridge | None = None
+_api_settings_callback: Callable[[], None] | None = None
+
+
+def register_api_settings_callback(
+    callback: Callable[[], None] | None,
+) -> None:
+    """Registers the GUI callback used by background workers to open API settings."""
+    global _api_settings_callback
+    _api_settings_callback = callback
+
+
+def get_api_settings_callback() -> Callable[[], None] | None:
+    """Returns the registered GUI callback that opens API settings, if any."""
+    return _api_settings_callback
 
 
 def _on_bridge_destroyed() -> None:
@@ -134,6 +159,7 @@ def _on_bridge_destroyed() -> None:
 def register_notification_bridge(
     tray_icon: QSystemTrayIcon | None = None,
     parent: QObject | None = None,
+    on_tray_click_setter: Callable[[Callable[[], None] | None], None] | None = None,
 ) -> NotificationBridge | None:
     """Initializes or updates the GUI-thread NotificationBridge."""
     global _notification_bridge
@@ -153,22 +179,26 @@ def register_notification_bridge(
         _notification_bridge = NotificationBridge(
             tray_icon=tray_icon,
             parent=parent or app,
+            on_tray_click_setter=on_tray_click_setter,
         )
         _notification_bridge.destroyed.connect(_on_bridge_destroyed)
     else:
         _notification_bridge.set_tray_icon(tray_icon)
+        _notification_bridge.set_tray_click_setter(on_tray_click_setter)
     return _notification_bridge
 
 
 def clear_notification_bridge() -> None:
     """Clears active desktop toasts and detaches the bridge (e.g., on app exit)."""
-    global _notification_bridge
+    global _notification_bridge, _api_settings_callback
     bridge = _notification_bridge
     _notification_bridge = None
+    _api_settings_callback = None
     if bridge is not None:
         try:
             bridge.clear_desktop_toasts()
             bridge.set_tray_icon(None)
+            bridge.set_tray_click_setter(None)
             bridge.deleteLater()
         except RuntimeError:
             pass

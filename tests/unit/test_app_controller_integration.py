@@ -86,11 +86,23 @@ def test_switch_provider_missing_key_notification_in_portuguese():
     ):
         controller._switch_provider("openai")
 
-    mock_notifier_cls.return_value.notify.assert_called_once_with(
+    mock_notifier_cls.return_value.notify.assert_called_once()
+    args, kwargs = mock_notifier_cls.return_value.notify.call_args
+    assert args == (
         "Jarvis",
-        "Chave de API de OpenAI não configurada.",
-        duration=3,
-        level="warning",
+        "Chave de API de OpenAI não configurada. Clique para configurar.",
+    )
+    assert kwargs["duration"] == 4
+    assert kwargs["level"] == "warning"
+    assert callable(kwargs["on_click"])
+
+    with patch.object(controller, "show_window"):
+        kwargs["on_click"]()
+    settings_tab = controller.main_window.settings_tab
+    assert controller.main_window.stacked_widget.currentWidget() is settings_tab
+    assert settings_tab.sub_stack.currentWidget() is settings_tab.pane_ai_keys
+    assert (
+        settings_tab.providers[settings_tab.provider_combo.currentIndex()] == "openai"
     )
 
 
@@ -517,3 +529,155 @@ def test_restart_application_sets_quitting_and_skips_unused_keyboard_unhook():
             assert "--restart" in mock_popen.call_args[0][0]
             mock_exit.assert_called_once_with(0)
             assert controller._quit_watchdog is None
+
+
+def test_settings_tab_command_palette_hotkey_rebinds_live():
+    app = QApplication.instance() or QApplication([])
+    controller = QtAppController(app, MagicMock(), MagicMock())
+    controller.start_command_palette(MagicMock())
+    controller.main_window.settings_tab.command_palette_hotkey_changed.emit(
+        "ctrl+alt+k"
+    )
+    assert controller._cp_hotkey == "ctrl+alt+k"
+
+
+def test_tray_provider_switch_preserves_activation_manager_config_ref(monkeypatch):
+    import time
+
+    from core.infra.config import config
+
+    monkeypatch.setitem(
+        config.setdefault("llm", {}),
+        "active_provider",
+        config.get("llm", {}).get("active_provider", "openrouter"),
+    )
+    app = QApplication.instance() or QApplication([])
+    controller = QtAppController(app, MagicMock(), MagicMock())
+    va_ref = config["voice_activation"]
+
+    with (
+        patch(
+            "core.ui.app_controller.KeyringManager.validate_provider_key",
+            return_value=True,
+        ),
+        patch("core.ui.app_controller.LiteLLMProvider") as mock_prov_cls,
+        patch("core.ui.app_controller.update_yaml_active_provider"),
+        patch("core.ui.app_controller.llm_agent.reinit_provider"),
+        patch("core.ui.app_controller.JarvisNotifier"),
+    ):
+        mock_prov_cls.return_value.test_connection.return_value = True
+        controller._switch_provider("gemini")
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.02)
+
+    assert config["voice_activation"] is va_ref
+
+
+def test_onboarding_selects_ai_keys_sub_tab():
+    from core.shared.constants import DEFAULT_PROVIDER
+
+    app = QApplication.instance() or QApplication([])
+    with (
+        patch("core.ui.app_controller.config", {"llm": {}}),
+        patch("core.ui.app_controller.show_warning") as mock_warn,
+    ):
+        ctrl = QtAppController(app, MagicMock(), MagicMock(), onboarding=True)
+    assert (
+        ctrl.main_window.settings_tab.sub_stack.currentWidget()
+        is ctrl.main_window.settings_tab.pane_ai_keys
+    )
+    assert (
+        DEFAULT_PROVIDER.capitalize() in mock_warn.call_args[0][1]
+        or "OpenRouter" in mock_warn.call_args[0][1]
+    )
+
+
+def test_tray_message_clicked_routes_through_single_shot_callback():
+    from core.infra.updater import ReleaseInfo
+
+    app = QApplication.instance() or QApplication([])
+    ctrl = QtAppController(app, MagicMock(), MagicMock())
+    info = ReleaseInfo(
+        version="2.0.0",
+        title="Release 2.0",
+        body="",
+        html_url="",
+        download_url="",
+        asset_name="",
+        asset_size=0,
+        has_update=True,
+    )
+    with (
+        patch("core.ui.app_controller.is_screen_locked", return_value=False),
+        patch.object(ctrl, "show_window") as mock_show,
+    ):
+        ctrl.main_window.hide()
+        ctrl._show_update_notification(info)
+        # Simulating unrelated tray notification must clear update callback
+        ctrl._show_minimized_message()
+        ctrl.tray_icon.messageClicked.emit()
+        app.processEvents()
+        mock_show.assert_not_called()
+
+
+def test_is_physical_hotkey_pressed_ignores_altgr():
+    import win32con
+
+    app = QApplication.instance() or QApplication([])
+    ctrl = QtAppController(app, MagicMock(), MagicMock())
+
+    # Simulate AltGr (VK_RMENU + VK_LCONTROL) + 'p', without VK_LMENU or VK_RCONTROL
+    def fake_key_state(vk: int) -> int:
+        if vk in (
+            win32con.VK_CONTROL,
+            win32con.VK_MENU,
+            win32con.VK_LCONTROL,
+            win32con.VK_RMENU,
+            ord("P"),
+        ):
+            return 0x8000
+        return 0
+
+    with patch("win32api.GetAsyncKeyState", side_effect=fake_key_state):
+        assert ctrl._is_physical_hotkey_pressed("ctrl+alt+p") is False
+
+
+def test_update_notification_does_not_arm_tray_callback_when_window_visible():
+    from core.infra.updater import ReleaseInfo
+
+    app = QApplication.instance() or QApplication([])
+    ctrl = QtAppController(app, MagicMock(), MagicMock())
+    info = ReleaseInfo(
+        version="2.0.0",
+        title="Release 2.0",
+        body="",
+        html_url="",
+        download_url="",
+        asset_name="",
+        asset_size=0,
+        has_update=True,
+    )
+    with (
+        patch("core.ui.app_controller.is_screen_locked", return_value=False),
+        patch("core.ui.app_controller.show_info"),
+        patch.object(ctrl.main_window, "isVisible", return_value=True),
+    ):
+        ctrl._active_tray_click_cb = None
+        ctrl._show_update_notification(info)
+        assert ctrl._active_tray_click_cb is None
+
+
+def test_open_api_key_settings_focuses_ai_keys_tab():
+    app = QApplication.instance() or QApplication([])
+    ctrl = QtAppController(app, MagicMock(), MagicMock())
+    with patch.object(ctrl, "show_window") as mock_show:
+        ctrl.open_api_key_settings("gemini")
+    mock_show.assert_called_once()
+    settings_tab = ctrl.main_window.settings_tab
+    assert ctrl.main_window.stacked_widget.currentWidget() is settings_tab
+    assert settings_tab.sub_stack.currentWidget() is settings_tab.pane_ai_keys
+    assert (
+        settings_tab.providers[settings_tab.provider_combo.currentIndex()] == "gemini"
+    )

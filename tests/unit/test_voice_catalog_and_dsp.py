@@ -161,3 +161,33 @@ def test_settings_tab_phrase_kit_buttons_align_flush_with_right_edge():
     tab.close()
     assert tab.voice_dl_status_lbl.wordWrap() is True
     assert tab.input_device_combo.maximumWidth() <= 380
+
+
+def test_voice_combo_box_paint_does_not_retrigger_repaint():
+    import time
+
+    from core.ui.widgets.voice_combo_box import TwoColumnVoiceComboBox
+
+    app = QApplication.instance() or QApplication([])
+    box = TwoColumnVoiceComboBox()
+    box.addItem("Jarvis Mark III\t60 MB")
+    box.setCurrentIndex(0)
+    box.show()
+    app.processEvents()
+
+    paints = 0
+    orig = box.paintEvent
+
+    def counting(ev):
+        nonlocal paints
+        paints += 1
+        orig(ev)
+
+    box.paintEvent = counting
+    box.repaint()
+    deadline = time.monotonic() + 0.12
+    while time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    box.close()
+    assert paints <= 5

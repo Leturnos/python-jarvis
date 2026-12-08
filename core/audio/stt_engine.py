@@ -1,4 +1,5 @@
 import gc
+import sys
 import threading
 from typing import Any
 
@@ -58,11 +59,10 @@ class STTEngine:
         )
 
         self._lock = threading.RLock()
+        self._transcribe_cv = threading.Condition(self._lock)
+        self._active_transcriptions = 0
         self._unload_timer: threading.Timer | None = None
         self.model: WhisperModel | None = None
-
-        if not self.lazy_load:
-            self.load()
 
     def load(self) -> None:
         """Loads the Whisper model into memory if not already loaded."""
@@ -83,10 +83,20 @@ class STTEngine:
 
     def unload(self) -> None:
         """Unloads the model and clears memory references."""
+        if sys.is_finalizing():
+            return
         with self._lock:
             if self._unload_timer is not None:
                 self._unload_timer.cancel()
                 self._unload_timer = None
+
+            if self._active_transcriptions > 0:
+                self._transcribe_cv.wait_for(
+                    lambda: self._active_transcriptions == 0, timeout=2.0
+                )
+            if self._active_transcriptions > 0:
+                logger.debug("Deferring STT unload while transcription is active.")
+                return
 
             if self.model is not None:
                 logger.info(
@@ -146,16 +156,25 @@ class STTEngine:
         sample_rate: int = 16000,
         initial_prompt: str | None = None,
     ) -> str:
+        pinned = False
         try:
-            # Ensure model is loaded (safety fallback)
-            if self.model is None:
-                self.load()
+            with self._lock:
+                # Ensure model is loaded (safety fallback)
                 if self.model is None:
+                    self.load()
+                model = self.model
+                if model is None:
                     return ""
+                self._active_transcriptions += 1
+                pinned = True
 
             # Convert raw bytes to numpy float32 array normalized to [-1.0, 1.0]
+            usable_bytes = len(audio_bytes) - (len(audio_bytes) % 2)
             audio_np = (
-                np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+                np.frombuffer(audio_bytes[:usable_bytes], dtype=np.int16).astype(
+                    np.float32
+                )
+                / 32768.0
             )
 
             logger.info("Transcribing audio with faster-whisper...")
@@ -176,7 +195,7 @@ class STTEngine:
             if prompt_to_use:
                 kwargs["initial_prompt"] = prompt_to_use
 
-            segments, info = self.model.transcribe(audio_np, **kwargs)
+            segments, info = model.transcribe(audio_np, **kwargs)
 
             raw_text = " ".join([segment.text for segment in segments]).strip()
             text = post_process_stt_text(raw_text)
@@ -188,6 +207,13 @@ class STTEngine:
         except Exception as e:
             logger.error(f"STT Error: {e}")
             raise TechnicalError(f"STT processing failed: {e}") from e
+        finally:
+            if pinned:
+                with self._lock:
+                    self._active_transcriptions = max(
+                        0, self._active_transcriptions - 1
+                    )
+                    self._transcribe_cv.notify_all()
 
 
 stt_engine = STTEngine()

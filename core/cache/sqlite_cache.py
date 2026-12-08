@@ -41,9 +41,9 @@ class SQLiteLLMCache(SQLiteBase, LLMCacheBase):
             logger.error(f"Error initializing SQLite cache: {e}")
 
     def _normalize(self, text: str) -> str:
-        """Normalizes text by making it lowercase and removing extra spaces/punctuation."""
+        """Normalizes text by making it lowercase and removing extra spaces/punctuation while keeping math/path operators."""
         text = text.lower()
-        text = re.sub(r"[^\w\s]", "", text)
+        text = re.sub(r"[^\w\s+\-*/=.:]", "", text)
         text = re.sub(r"\s+", " ", text).strip()
         return text
 
@@ -88,8 +88,8 @@ class SQLiteLLMCache(SQLiteBase, LLMCacheBase):
         return None
 
     def set(self, instruction: str, response: dict[str, Any]) -> None:
-        # Only cache actions (e.g., skip 'chat' type)
-        if response.get("type") != "action":
+        # Only cache deterministic actions, media, and cacheable tool_calls (skip 'chat')
+        if response.get("type") not in {"action", "media", "tool_call"}:
             return
 
         normalized = self._normalize(instruction)

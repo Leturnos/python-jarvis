@@ -70,3 +70,30 @@ def test_cache_ttl_expiration(temp_cache):
 
     # Should be None now
     assert temp_cache.get(instruction) is None
+
+
+def test_sqlite_cache_stores_media_and_tool_call_and_distinguishes_math_ops(tmp_path):
+    cache = SQLiteLLMCache(db_path=tmp_path / "c.db")
+    cache.set("tocar rock", {"type": "media", "action": "play_query", "query": "rock"})
+    cache.set(
+        "quanto é 2 + 2",
+        {
+            "type": "tool_call",
+            "tool_name": "calculator",
+            "parameters": {"expression": "2+2"},
+        },
+    )
+    cache.set(
+        "quanto é 2 * 2",
+        {
+            "type": "tool_call",
+            "tool_name": "calculator",
+            "parameters": {"expression": "2*2"},
+        },
+    )
+    cached_media = cache.get("tocar rock")
+    cached_add = cache.get("quanto é 2 + 2")
+    cached_mul = cache.get("quanto é 2 * 2")
+    assert cached_media is not None and cached_media["type"] == "media"
+    assert cached_add is not None and cached_add["parameters"]["expression"] == "2+2"
+    assert cached_mul is not None and cached_mul["parameters"]["expression"] == "2*2"

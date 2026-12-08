@@ -119,3 +119,21 @@ class TestJarvisTrayAdapter:
         assert tray.is_muted() is False
         assert state_manager.get_state() == JarvisState.IDLE
         assert tray.mute_until == 0.0
+
+    def test_tray_adapter_clears_mute_until_on_dashboard_idle_and_sleeping(
+        self,
+    ) -> None:
+        notifier = MagicMock()
+        tray = JarvisTrayAdapter(notifier=notifier)
+
+        tray.set_mute(10)
+        assert tray.mute_until > 0.0
+        state_manager.set_state(JarvisState.IDLE)
+        assert tray.mute_until == 0.0
+        assert tray.is_muted() is False
+
+        tray.set_mute(10)
+        state_manager.set_state(JarvisState.SLEEPING)
+        assert tray.mute_until == 0.0
+        assert tray.is_muted() is True
+        assert state_manager.get_state() == JarvisState.SLEEPING

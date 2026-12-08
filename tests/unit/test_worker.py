@@ -345,7 +345,7 @@ def test_handle_llm_fallback_media_resolver_fails(
     mock_media_resolver_cls.return_value = mock_media_resolver
     mock_media_resolver.resolve_intent.return_value = None
 
-    assert _handle_llm(job, mock_dispatcher, mock_notifier) is True
+    assert _handle_llm(job, mock_dispatcher, mock_notifier) is False
     mock_dispatcher.tts_engine.speak.assert_called_with(
         "Desculpe, não consegui preparar a mídia."
     )
@@ -615,12 +615,28 @@ def test_worker_thread_speaks_on_llm_auth_and_quota_errors(
         lambda o, n, c: stop_worker() if n == JarvisState.IDLE else None
     )
 
-    command_worker(task_queue, mock_dispatcher, mock_notifier, stop_event, worker_busy)
+    from core.ui.notifications import register_api_settings_callback
+
+    api_cb = MagicMock()
+    register_api_settings_callback(api_cb)
+    try:
+        command_worker(
+            task_queue, mock_dispatcher, mock_notifier, stop_event, worker_busy
+        )
+    finally:
+        register_api_settings_callback(None)
 
     assert job_auth.status == JobStatus.FAILED
     assert job_auth.retries == 0
     mock_dispatcher.tts_engine.speak.assert_called_with(
         "Chave de API inválida ou não configurada."
+    )
+    mock_notifier.notify.assert_called_with(
+        "Jarvis — Chave de API necessária",
+        "Chave de API inválida ou não configurada. Clique para abrir as configurações de IA.",
+        duration=6,
+        level="warning",
+        on_click=api_cb,
     )
 
     # 2. Test Quota Exhausted Error (Rate limit with status_code == 429)
@@ -706,3 +722,45 @@ def test_handle_llm_local_sleep_command(
     mock_dispatcher.handle_plan.assert_called_once()
     plan = mock_dispatcher.handle_plan.call_args[0][0]
     assert plan.intent == "sleep"
+
+
+@patch("core.execution.worker.resolver")
+@patch("core.execution.worker.llm_agent")
+def test_handle_llm_resets_source_and_propagates_handle_plan_false(
+    mock_llm: MagicMock,
+    mock_resolver: MagicMock,
+    mock_dispatcher: MagicMock,
+    mock_notifier: MagicMock,
+) -> None:
+    mock_dispatcher.last_input_source = "stale_plugin"
+    mock_resolver.resolve.return_value = None
+    mock_llm.process_instruction.return_value = {
+        "schema_version": "1.0",
+        "type": "action",
+        "intent": "abrir_calc",
+        "explanation": "Abrir",
+        "global_risk": "safe",
+        "steps": [{"type": "open_app", "target": "calc.exe"}],
+    }
+    mock_dispatcher.handle_plan.return_value = False
+    job = Job(type=JobType.LLM_DYNAMIC, payload=b"", payload_text="abra calculadora")
+
+    result = _handle_llm(job, mock_dispatcher, mock_notifier)
+
+    assert result is False
+    assert mock_dispatcher.last_input_source == "voice_llm"
+
+
+def test_worker_walks_nested_cause_chain_for_auth_error() -> None:
+    from core.execution.worker import _find_exception_in_chain
+    from core.llm import LLMAuthenticationError
+    from core.shared.errors import TechnicalError
+
+    root_auth = LLMAuthenticationError("invalid api key")
+    mid = RuntimeError("wrapper")
+    mid.__cause__ = root_auth
+    outer = TechnicalError("llm failed")
+    outer.__cause__ = mid
+
+    found = _find_exception_in_chain(outer, (LLMAuthenticationError,))
+    assert found is root_auth

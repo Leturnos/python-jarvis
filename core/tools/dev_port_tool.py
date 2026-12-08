@@ -1,3 +1,4 @@
+import os
 from typing import Any
 
 import psutil
@@ -105,7 +106,16 @@ class DevPortTool(BaseTool):
         listen_conns = [c for c in connections if c.status == psutil.CONN_LISTEN]
 
         if port is not None:
-            target_port = int(port)
+            try:
+                target_port = int(port)
+                if target_port <= 0 or target_port > 65535:
+                    raise ValueError("out of range")
+            except (ValueError, TypeError):
+                return {
+                    "success": False,
+                    "action": "inspect",
+                    "error": "Informe uma porta válida entre 1 e 65535.",
+                }
             matched = [
                 c for c in listen_conns if c.laddr and c.laddr.port == target_port
             ]
@@ -159,28 +169,35 @@ class DevPortTool(BaseTool):
         }
 
     def _kill_port(self, port: int | None) -> dict[str, Any]:
-        if port is None or int(port) <= 0 or int(port) > 65535:
+        try:
+            target_port = int(port) if port is not None else 0
+        except (ValueError, TypeError):
+            target_port = 0
+
+        if target_port <= 0 or target_port > 65535:
             return {
                 "success": False,
                 "action": "kill",
                 "error": "Informe uma porta válida entre 1 e 65535 para encerrar o processo.",
             }
 
-        target_port = int(port)
         try:
             connections = psutil.net_connections(kind="inet")
         except Exception as e:
             return {"success": False, "action": "kill", "error": str(e)}
 
-        matched = [
-            c
-            for c in connections
-            if c.status == psutil.CONN_LISTEN
-            and c.laddr
-            and c.laddr.port == target_port
-        ]
+        matched_pids = list(
+            dict.fromkeys(
+                c.pid
+                for c in connections
+                if c.status == psutil.CONN_LISTEN
+                and c.laddr
+                and c.laddr.port == target_port
+                and c.pid
+            )
+        )
 
-        if not matched or not matched[0].pid:
+        if not matched_pids:
             return {
                 "success": False,
                 "action": "kill",
@@ -188,56 +205,72 @@ class DevPortTool(BaseTool):
                 "error": f"Nenhum processo foi encontrado escutando na porta {target_port}.",
             }
 
-        pid = matched[0].pid
-        if pid <= 4:
-            return {
-                "success": False,
-                "action": "kill",
-                "error": f"Operação bloqueada: o PID {pid} pertence ao Kernel/Sistema do Windows.",
-            }
-
-        try:
-            proc = psutil.Process(pid)
-            proc_name = proc.name()
-
-            if proc_name.lower() in CRITICAL_SYSTEM_PROCESSES:
+        self_pid = os.getpid()
+        killed_names: list[str] = []
+        killed_pids: list[int] = []
+        for pid in matched_pids:
+            if pid <= 4:
                 return {
                     "success": False,
                     "action": "kill",
-                    "error": f"Operação bloqueada: o processo '{proc_name}' é um serviço crítico do Windows.",
+                    "error": f"Operação bloqueada: o PID {pid} pertence ao Kernel/Sistema do Windows.",
+                }
+            if pid == self_pid:
+                return {
+                    "success": False,
+                    "action": "kill",
+                    "error": f"Operação bloqueada: o PID {pid} pertence ao próprio Jarvis.",
                 }
 
-            proc.terminate()
-            gone, alive = psutil.wait_procs([proc], timeout=3.0)
-            if alive:
-                proc.kill()
+            try:
+                proc = psutil.Process(pid)
+                proc_name = proc.name()
 
-            logger.info(
-                f"Successfully killed process '{proc_name}' (PID: {pid}) occupying port {target_port}."
-            )
-            return {
-                "success": True,
-                "action": "kill",
-                "port": target_port,
-                "killed_pid": pid,
-                "killed_process": proc_name,
-                "message": f"Processo '{proc_name}' (PID: {pid}) na porta {target_port} finalizado com sucesso.",
-            }
-        except psutil.NoSuchProcess:
+                if proc_name.lower() in CRITICAL_SYSTEM_PROCESSES:
+                    return {
+                        "success": False,
+                        "action": "kill",
+                        "error": f"Operação bloqueada: o processo '{proc_name}' é um serviço crítico do Windows.",
+                    }
+
+                proc.terminate()
+                _gone, alive = psutil.wait_procs([proc], timeout=3.0)
+                if alive:
+                    proc.kill()
+
+                killed_pids.append(pid)
+                killed_names.append(proc_name)
+                logger.info(
+                    f"Successfully killed process '{proc_name}' (PID: {pid}) occupying port {target_port}."
+                )
+            except psutil.NoSuchProcess:
+                continue
+            except (psutil.AccessDenied, PermissionError) as e:
+                return {
+                    "success": False,
+                    "action": "kill",
+                    "error": f"Acesso negado ao tentar finalizar processo PID {pid}: execute como Administrador se necessário. ({e})",
+                }
+            except Exception as e:
+                logger.error(f"Error killing process on port {target_port}: {e}")
+                return {"success": False, "action": "kill", "error": str(e)}
+
+        if not killed_pids:
             return {
                 "success": True,
                 "action": "kill",
                 "message": f"O processo na porta {target_port} já havia sido encerrado.",
             }
-        except (psutil.AccessDenied, PermissionError) as e:
-            return {
-                "success": False,
-                "action": "kill",
-                "error": f"Acesso negado ao tentar finalizar processo PID {pid}: execute como Administrador se necessário. ({e})",
-            }
-        except Exception as e:
-            logger.error(f"Error killing process on port {target_port}: {e}")
-            return {"success": False, "action": "kill", "error": str(e)}
+
+        return {
+            "success": True,
+            "action": "kill",
+            "port": target_port,
+            "killed_pid": killed_pids[0],
+            "killed_pids": killed_pids,
+            "killed_process": killed_names[0],
+            "message": f"Processo '{killed_names[0]}' (PID: {killed_pids[0]}) na porta {target_port} finalizado com sucesso.",
+        }
 
     @staticmethod
     def _get_process_info(pid: int | None) -> dict[str, Any]:
@@ -245,13 +278,16 @@ class DevPortTool(BaseTool):
             return {"pid": None, "name": "Desconhecido"}
         try:
             proc = psutil.Process(pid)
-            mem_mb = round(proc.memory_info().rss / (1024 * 1024), 1)
-            cmd = " ".join(proc.cmdline()[:4])
-            return {
-                "pid": pid,
-                "name": proc.name(),
-                "memory_mb": mem_mb,
-                "command_sample": cmd,
-            }
+            name = proc.name()
         except Exception:
             return {"pid": pid, "name": "Desconhecido"}
+        info: dict[str, Any] = {"pid": pid, "name": name}
+        try:
+            info["memory_mb"] = round(proc.memory_info().rss / (1024 * 1024), 1)
+        except Exception:
+            pass
+        try:
+            info["command_sample"] = " ".join(proc.cmdline()[:4])
+        except Exception:
+            pass
+        return info
