@@ -201,7 +201,7 @@ def test_get_user_config_path_and_log_dir_portable_mode(tmp_path, monkeypatch):
 
 def test_manage_autostart_uses_context_manager_and_minimal_permissions(tmp_path):
     import sys
-    from unittest.mock import MagicMock
+    from unittest.mock import MagicMock, call
 
     from core.shared import utils
 
@@ -220,10 +220,104 @@ def test_manage_autostart_uses_context_manager_and_minimal_permissions(tmp_path)
 
         res = utils.manage_autostart(enable=True)
         assert "successfully added" in res
-        mock_winreg.OpenKey.assert_called_once_with(
-            1, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, 2
-        )
-        mock_key.__exit__.assert_called_once()
+        assert mock_winreg.OpenKey.call_args_list == [
+            call(1, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, 2),
+            call(
+                1,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+                0,
+                2,
+            ),
+        ]
+        mock_winreg.DeleteValue.assert_called_once_with(mock_key, "JarvisAI")
+        assert mock_key.__exit__.call_count == 2
+
+
+def test_manage_autostart_enable_ignores_missing_startup_approved_override(tmp_path):
+    import sys
+    from unittest.mock import MagicMock
+
+    from core.shared import utils
+
+    mock_key = MagicMock()
+    mock_key.__enter__.return_value = mock_key
+
+    with (
+        patch.object(utils, "winreg") as mock_winreg,
+        patch.object(sys, "frozen", True, create=True),
+        patch.object(sys, "executable", str(tmp_path / "Jarvis.exe")),
+    ):
+        mock_winreg.HKEY_CURRENT_USER = 1
+        mock_winreg.KEY_SET_VALUE = 2
+        mock_winreg.REG_SZ = 1
+        mock_winreg.OpenKey.return_value = mock_key
+        mock_winreg.DeleteValue.side_effect = FileNotFoundError()
+
+        res = utils.manage_autostart(enable=True)
+        assert "successfully added" in res
+
+
+def test_is_autostart_enabled_check_false_when_startup_approved_disabled():
+    from unittest.mock import MagicMock
+
+    from core.shared import utils
+
+    mock_key = MagicMock()
+    mock_key.__enter__.return_value = mock_key
+
+    with patch.object(utils, "winreg") as mock_winreg:
+        mock_winreg.HKEY_CURRENT_USER = 1
+        mock_winreg.KEY_READ = 131097
+        mock_winreg.OpenKey.return_value = mock_key
+        mock_winreg.QueryValueEx.side_effect = [
+            ('"C:\\Jarvis\\Jarvis.exe" --hidden', 1),
+            (b"\x03" + b"\x00" * 11, 3),
+        ]
+
+        assert utils.is_autostart_enabled_check() is False
+        assert mock_key.__exit__.call_count == 2
+
+
+def test_is_autostart_enabled_check_true_when_startup_approved_enabled():
+    from unittest.mock import MagicMock
+
+    from core.shared import utils
+
+    mock_key = MagicMock()
+    mock_key.__enter__.return_value = mock_key
+
+    with patch.object(utils, "winreg") as mock_winreg:
+        mock_winreg.HKEY_CURRENT_USER = 1
+        mock_winreg.KEY_READ = 131097
+        mock_winreg.OpenKey.return_value = mock_key
+        mock_winreg.QueryValueEx.side_effect = [
+            ('"C:\\Jarvis\\Jarvis.exe" --hidden', 1),
+            (b"\x02" + b"\x00" * 11, 3),
+        ]
+
+        assert utils.is_autostart_enabled_check() is True
+        assert mock_key.__exit__.call_count == 2
+
+
+def test_is_autostart_enabled_check_true_when_startup_approved_missing():
+    from unittest.mock import MagicMock
+
+    from core.shared import utils
+
+    mock_key = MagicMock()
+    mock_key.__enter__.return_value = mock_key
+
+    with patch.object(utils, "winreg") as mock_winreg:
+        mock_winreg.HKEY_CURRENT_USER = 1
+        mock_winreg.KEY_READ = 131097
+        mock_winreg.OpenKey.return_value = mock_key
+        mock_winreg.QueryValueEx.side_effect = [
+            ('"C:\\Jarvis\\Jarvis.exe" --hidden', 1),
+            FileNotFoundError(),
+        ]
+
+        assert utils.is_autostart_enabled_check() is True
+        assert mock_key.__exit__.call_count == 2
 
 
 def test_manage_autostart_disable_safe_unlink_and_closes_key(tmp_path):

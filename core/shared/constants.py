@@ -93,6 +93,9 @@ WAKE_WORD_MODELS_PATH = os.path.join("models", "*.onnx")
 
 # Autostart / Startup Registry Keys
 REGISTRY_AUTOSTART_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+REGISTRY_STARTUP_APPROVED_PATH = (
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+)
 REGISTRY_APP_NAME = "JarvisAI"
 AUTOSTART_SHORTCUT_NAME = "Jarvis.lnk"
 AUTOSTART_LAUNCHER_NAME = "launcher.vbs"

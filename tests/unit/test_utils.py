@@ -158,7 +158,8 @@ def test_manage_autostart_frozen_mode(mock_winreg):
             mock_winreg.REG_SZ,
             r'"C:\Jarvis\Jarvis.exe" --hidden',
         )
-        mock_key.__exit__.assert_called_once()
+        mock_winreg.DeleteValue.assert_called_once_with(mock_key, "JarvisAI")
+        assert mock_key.__exit__.call_count == 2
         mock_open_file.assert_not_called()
 
 
@@ -208,7 +209,8 @@ def test_manage_autostart_dev_mode(
         mock_winreg.SetValueEx.assert_called_once_with(
             mock_key, "JarvisAI", 0, mock_winreg.REG_SZ, '"fake_shortcut.lnk"'
         )
-        mock_key.__exit__.assert_called_once()
+        mock_winreg.DeleteValue.assert_called_once_with(mock_key, "JarvisAI")
+        assert mock_key.__exit__.call_count == 2
 
         # 4. Verify the exact content written to launcher.vbs
         mock_file_open.assert_called_once()
@@ -295,11 +297,15 @@ def test_is_autostart_enabled_check_true(mock_winreg):
     mock_key = MagicMock()
     mock_key.__enter__.return_value = mock_key
     mock_winreg.OpenKey.return_value = mock_key
+    mock_winreg.QueryValueEx.side_effect = [
+        (r'"C:\Jarvis\Jarvis.exe" --hidden', 1),
+        (b"\x02" + b"\x00" * 11, 3),
+    ]
 
     assert is_autostart_enabled_check() is True
-    mock_winreg.OpenKey.assert_called_once()
-    mock_winreg.QueryValueEx.assert_called_once_with(mock_key, "JarvisAI")
-    mock_key.__exit__.assert_called_once()
+    assert mock_winreg.OpenKey.call_count == 2
+    assert mock_winreg.QueryValueEx.call_count == 2
+    assert mock_key.__exit__.call_count == 2
 
 
 @patch("core.shared.utils.winreg")

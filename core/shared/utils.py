@@ -13,6 +13,11 @@ import win32com.client
 from PIL import Image, ImageDraw
 
 from core.infra.logger_config import logger
+from core.shared.constants import (
+    REGISTRY_APP_NAME,
+    REGISTRY_AUTOSTART_PATH,
+    REGISTRY_STARTUP_APPROVED_PATH,
+)
 from core.shared.paths import get_app_root
 
 # Lazy reference to avoid circular import: config -> utils -> history_db -> config
@@ -154,10 +159,50 @@ def generate_icon_if_needed() -> str:
     return str(icon_path)
 
 
+def _clear_startup_approved_override(app_name: str) -> None:
+    """Removes any Windows Task Manager disabled override in StartupApproved\\Run."""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            REGISTRY_STARTUP_APPROVED_PATH,
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as approved_key:
+            winreg.DeleteValue(approved_key, app_name)
+            logger.info(f"Cleared Windows StartupApproved override for '{app_name}'.")
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        logger.warning(
+            f"Could not clear StartupApproved override for '{app_name}': {exc}"
+        )
+
+
+def _is_startup_approved(app_name: str) -> bool:
+    """Returns False only if Windows StartupApproved explicitly marks the app disabled."""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            REGISTRY_STARTUP_APPROVED_PATH,
+            0,
+            winreg.KEY_READ,
+        ) as approved_key:
+            raw_value, _ = winreg.QueryValueEx(approved_key, app_name)
+    except FileNotFoundError:
+        return True
+    except Exception:
+        return True
+
+    if isinstance(raw_value, (bytes, bytearray)) and len(raw_value) > 0:
+        # Windows uses an even first byte (e.g. 0x02) for enabled and odd (e.g. 0x03) for disabled.
+        return (raw_value[0] & 0x01) == 0
+    return True
+
+
 def manage_autostart(enable: bool = True) -> str:
     """Adds or removes Jarvis from Windows Startup using a Shortcut in the Registry."""
-    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-    app_name = "JarvisAI"
+    key_path = REGISTRY_AUTOSTART_PATH
+    app_name = REGISTRY_APP_NAME
 
     try:
         with winreg.OpenKey(
@@ -181,6 +226,7 @@ def manage_autostart(enable: bool = True) -> str:
             if getattr(sys, "frozen", False):
                 cmd = f'"{sys.executable}" --hidden'
                 winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, cmd)
+                _clear_startup_approved_override(app_name)
                 logger.info(
                     f"Jarvis added to Startup Registry pointing to executable: {cmd}"
                 )
@@ -215,6 +261,7 @@ objShell.Run "uv run main.py --hidden", 0, False
 
             # Set the Registry to point to the SHORTCUT in the resources folder
             winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, f'"{shortcut_path}"')
+            _clear_startup_approved_override(app_name)
 
             logger.info(
                 f"Jarvis added to Startup Registry via VBS launcher: {vbs_path}"
@@ -227,19 +274,20 @@ objShell.Run "uv run main.py --hidden", 0, False
 
 
 def is_autostart_enabled_check() -> bool:
-    """Checks if the registry key exists."""
-    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-    app_name = "JarvisAI"
+    """Checks if the registry key exists and is not disabled by Windows StartupApproved."""
+    key_path = REGISTRY_AUTOSTART_PATH
+    app_name = REGISTRY_APP_NAME
     try:
         with winreg.OpenKey(
             winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ
         ) as key:
             winreg.QueryValueEx(key, app_name)
-            return True
     except FileNotFoundError:
         return False
     except Exception:
         return False
+
+    return _is_startup_approved(app_name)
 
 
 try:
