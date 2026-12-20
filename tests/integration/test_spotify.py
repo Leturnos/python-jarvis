@@ -335,8 +335,10 @@ def test_automator_spotify_click_play_search_chains_playlist(
             cv_matcher=cv_matcher,
         )
         automator.activate_spotify_window = MagicMock(return_value=True)
-        # Mock is_spotify_playing to return False so it chains
-        automator.is_spotify_playing = MagicMock(return_value=False)
+        # First 3 polls (Step 4) fail so it chains to Step 5 playlist click, which then starts playback
+        automator.is_spotify_playing = MagicMock(
+            side_effect=[False, False, False, True]
+        )
 
         res = automator.spotify_click_play(click_type="search")
         assert res
@@ -744,3 +746,617 @@ def test_spotify_provider_seeds_user_playlists_from_app_root(tmp_path):
         assert user_file.exists()
         assert json.loads(user_file.read_text(encoding="utf-8")) == custom_catalog
         assert provider._load_intents()["custom_mood"] == "spotify:playlist:custom123"
+
+
+def test_spotify_provider_uses_raw_text_when_llm_paraphrases(tmp_path):
+    import json
+
+    catalog = {
+        "intents": {
+            "gaming": "spotify:playlist:game123",
+            "fallback_playlist": "spotify:user:spotify:collection",
+        },
+        "keywords": {"gaming": ["jogo"]},
+    }
+    p = tmp_path / "playlists.json"
+    p.write_text(json.dumps(catalog), encoding="utf-8")
+
+    provider = SpotifyProvider(playlists_path=p)
+    intent = MediaIntent(
+        action=MediaAction.PLAY_QUERY,
+        query="trilha eletrônica arcade",
+        query_type=QueryType.MOOD,
+        raw_text="coloca musica de jogo no spotify",
+    )
+    plan = provider.resolve(intent)
+    assert plan is not None
+    assert plan.playlist_key == "gaming"
+    assert plan.strategy == AutoplayStrategy.MEDIA_KEY
+    assert plan.steps[0].payload["target"] == "spotify:playlist:game123"
+
+
+def test_spotify_provider_routes_unmatched_genre_to_playlist_search():
+    provider = SpotifyProvider(playlists_path="data/media/playlists.json")
+
+    pop_plan = provider.resolve(
+        MediaIntent(
+            action=MediaAction.PLAY_QUERY,
+            query="música pop",
+            query_type=QueryType.MOOD,
+        )
+    )
+    assert pop_plan is not None
+    assert pop_plan.strategy == AutoplayStrategy.TAB_ENTER
+    assert pop_plan.playlist_key is None
+    assert pop_plan.steps[0].payload["target"] == "spotify:search:playlist+pop"
+
+    rock_plan = provider.resolve(
+        MediaIntent(
+            action=MediaAction.PLAY_QUERY,
+            query="rock clássico",
+            query_type=QueryType.MIXED,
+        )
+    )
+    assert rock_plan is not None
+    assert rock_plan.strategy == AutoplayStrategy.TAB_ENTER
+    assert rock_plan.playlist_key is None
+    assert (
+        rock_plan.steps[0].payload["target"]
+        == "spotify:search:playlist+rock+cl%C3%A1ssico"
+    )
+
+    entity_plan = provider.resolve(
+        MediaIntent(
+            action=MediaAction.PLAY_QUERY,
+            query="ACDC",
+            query_type=QueryType.ENTITY,
+        )
+    )
+    assert entity_plan is not None
+    assert entity_plan.strategy == AutoplayStrategy.TAB_ENTER
+    assert entity_plan.playlist_key is None
+    assert entity_plan.steps[0].payload["target"] == "spotify:search:acdc"
+
+
+def test_spotify_provider_routes_vague_or_empty_requests_to_fallback_playlist():
+    provider = SpotifyProvider(playlists_path="data/media/playlists.json")
+
+    for intent in (
+        MediaIntent(
+            action=MediaAction.PLAY_QUERY,
+            query="coloca uma música aí",
+            query_type=QueryType.MOOD,
+        ),
+        MediaIntent(
+            action=MediaAction.PLAY_QUERY,
+            query="",
+            query_type=QueryType.MOOD,
+        ),
+        MediaIntent(
+            action=MediaAction.PLAY_QUERY,
+            query="   ",
+            query_type=QueryType.ENTITY,
+        ),
+    ):
+        plan = provider.resolve(intent)
+        assert plan is not None
+        assert plan.playlist_key == "fallback_playlist"
+        assert plan.strategy == AutoplayStrategy.MEDIA_KEY
+        assert plan.steps[0].payload["target"] == "spotify:user:spotify:collection"
+
+
+def test_spotify_provider_and_media_resolver_resolve_fallback():
+    from core.media.resolver import MediaResolver
+
+    provider = SpotifyProvider(playlists_path="data/media/playlists.json")
+    plan = provider.resolve_fallback()
+    assert plan.playlist_key == "fallback_playlist"
+    assert plan.strategy == AutoplayStrategy.MEDIA_KEY
+    assert plan.steps[0].payload["target"] == "spotify:user:spotify:collection"
+
+    resolver = MediaResolver()
+    r_plan = resolver.resolve_fallback()
+    assert r_plan.playlist_key == "fallback_playlist"
+    assert r_plan.strategy == AutoplayStrategy.MEDIA_KEY
+
+
+def test_spotify_provider_logs_structured_resolution_info(caplog):
+    import logging
+
+    provider = SpotifyProvider(playlists_path="data/media/playlists.json")
+    with caplog.at_level(logging.INFO, logger="Jarvis"):
+        plan = provider.resolve(
+            MediaIntent(
+                action=MediaAction.PLAY_QUERY,
+                query="música de jogo",
+                query_type=QueryType.MOOD,
+            )
+        )
+    assert plan is not None
+    assert any(
+        "SpotifyProvider resolved" in rec.message
+        and "playlist_key=gaming" in rec.message
+        and "playlists.json" in rec.message
+        and "spotify:playlist:" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_spotify_provider_resolve_local_text_gate_positive_and_negative(tmp_path):
+    import json
+
+    # Include legacy 'play' keyword to verify unmodified user catalogs stay safe
+    catalog = {
+        "intents": {
+            "focus": "spotify:playlist:focus1",
+            "workout": "spotify:playlist:workout1",
+            "chill": "spotify:playlist:chill1",
+            "sad_songs": "spotify:playlist:sad1",
+            "gaming": "spotify:playlist:game1",
+            "fallback_playlist": "spotify:user:spotify:collection",
+        },
+        "keywords": {
+            "focus": ["focar", "estudar", "foco"],
+            "workout": ["treinar", "academia", "peso"],
+            "chill": ["relaxar", "calma", "dormir"],
+            "sad_songs": ["triste", "bad"],
+            "gaming": ["jogar", "jogo", "game", "videogame", "play", "lol", "valorant"],
+        },
+    }
+    p = tmp_path / "playlists.json"
+    p.write_text(json.dumps(catalog), encoding="utf-8")
+    provider = SpotifyProvider(playlists_path=p)
+
+    positives = [
+        ("coloca musica de jogo no spotify", "gaming"),
+        ("coloca musica de videogame no spotify", "gaming"),
+        ("toca playlist pra focar", "focus"),
+        ("quero ouvir musica pra jogar valorant", "gaming"),
+        ("toca algo pra relaxar", "chill"),
+        ("toca música para estudar", "focus"),
+        ("toca musica calma", "chill"),
+        ("reproduz musica de jogo no spotify", "gaming"),
+        ("reproduzir playlist de foco", "focus"),
+        ("pôr música de jogo no spotify", "gaming"),
+        ("toca musica de jogo por favor", "gaming"),
+    ]
+    for phrase, expected_key in positives:
+        plan = provider.resolve_local_text(phrase)
+        assert plan is not None, f"Expected local hit for '{phrase}'"
+        assert plan.playlist_key == expected_key
+        assert plan.strategy == AutoplayStrategy.MEDIA_KEY
+
+    negatives = [
+        "quero jogar valorant",
+        "abrir jogo",
+        "coloca um timer de 5 minutos",
+        "abaixa o som do jogo",
+        "tira o som do jogo",
+        "qual música combina com estudo?",
+        "toca musica de jogo no youtube",
+        "coloca musica de jogo no prime video",
+        "toca ACDC",
+        "toca Coldplay",
+        "toca Bad Bunny",
+        "toca Peso Pluma",
+        "toca Game of Thrones",
+        "toca Playboi Carti",
+        "toca Calma",
+        "coloca musica pop no spotify",
+        "coloca uma música",
+        "para a musica de jogo por favor",
+        "para o som do jogo por favor",
+        "por que toca musica de jogo",
+        "coloca o som do video",
+        "toca musica do video",
+        "toca musica do lollapalooza",
+    ]
+    for phrase in negatives:
+        assert provider.resolve_local_text(phrase) is None, (
+            f"Expected local miss for '{phrase}'"
+        )
+
+
+@patch("core.media.spotify_automator.pyautogui")
+@patch("core.media.spotify_automator.gw")
+@patch("core.media.spotify_automator.WindowManager")
+def test_automator_search_returns_false_and_sets_playback_failed(
+    mock_wm_class, mock_gw, mock_pyautogui
+):
+    mock_wm = MagicMock()
+    mock_wm_class.return_value = mock_wm
+
+    mock_win = MagicMock()
+    mock_win.left = 100
+    mock_win.top = 200
+    mock_win.width = 1000
+    mock_win.height = 800
+    mock_win.title = "Spotify Premium"
+    mock_gw.getAllWindows.return_value = [mock_win]
+    mock_wm.find_processes.return_value = {1234}
+
+    with (
+        patch(
+            "core.media.spotify_automator.win32process.GetWindowThreadProcessId",
+            return_value=(0, 1234),
+        ),
+        patch("time.sleep"),
+    ):
+        cv_matcher = MagicMock()
+        cv_matcher.locate_template_multiscale.return_value = None
+        automator = SpotifyAutomator(
+            config={},
+            window_manager=mock_wm,
+            tts_engine=MagicMock(),
+            cv_matcher=cv_matcher,
+        )
+        automator.activate_spotify_window = MagicMock(return_value=True)
+        automator.is_spotify_playing = MagicMock(return_value=False)
+
+        res = automator.spotify_click_play(
+            click_type="search", uri="spotify:search:asdfghjkl12345"
+        )
+        assert res is False
+        assert automator.last_failure_reason == "playback_failed"
+
+
+@patch("core.media.spotify_automator.pyautogui")
+@patch("core.media.spotify_automator.gw")
+@patch("core.media.spotify_automator.WindowManager")
+def test_automator_search_detects_unchanged_track_when_already_playing(
+    mock_wm_class, mock_gw, mock_pyautogui
+):
+    mock_wm = MagicMock()
+    mock_wm_class.return_value = mock_wm
+
+    mock_win = MagicMock()
+    mock_win.left = 100
+    mock_win.top = 200
+    mock_win.width = 1000
+    mock_win.height = 800
+    mock_win.title = "Queen - Bohemian Rhapsody"
+    mock_gw.getAllWindows.return_value = [mock_win]
+    mock_wm.find_processes.return_value = {1234}
+
+    with (
+        patch(
+            "core.media.spotify_automator.win32process.GetWindowThreadProcessId",
+            return_value=(0, 1234),
+        ),
+        patch("time.sleep"),
+    ):
+        cv_matcher = MagicMock()
+        cv_matcher.locate_template_multiscale.return_value = None
+        automator = SpotifyAutomator(
+            config={},
+            window_manager=mock_wm,
+            tts_engine=MagicMock(),
+            cv_matcher=cv_matcher,
+        )
+        automator.activate_spotify_window = MagicMock(return_value=True)
+
+        # Title stays stuck on old track -> must detect failed track switch
+        res = automator.spotify_click_play(
+            click_type="search", uri="spotify:search:acdc"
+        )
+        assert res is False
+        assert automator.last_failure_reason == "playback_failed"
+
+
+def test_automator_wait_for_playback_accepts_changed_title_or_matching_query():
+    automator = SpotifyAutomator(
+        config={},
+        window_manager=MagicMock(),
+        tts_engine=MagicMock(),
+        cv_matcher=MagicMock(),
+    )
+    win = MagicMock()
+    win.title = "AC/DC - Back In Black"
+    automator.find_spotify_window = MagicMock(return_value=win)
+
+    with patch("time.sleep"):
+        assert (
+            automator._wait_for_playback(
+                max_attempts=1,
+                interval=0.01,
+                previous_title="Queen - Bohemian Rhapsody",
+                uri="spotify:search:acdc",
+            )
+            is True
+        )
+        # Re-requesting already playing artist/track also counts as success
+        assert (
+            automator._wait_for_playback(
+                max_attempts=1,
+                interval=0.01,
+                previous_title="AC/DC - Back In Black",
+                uri="spotify:search:back+in+black",
+            )
+            is True
+        )
+        # Unchanged unrelated title fails
+        assert (
+            automator._wait_for_playback(
+                max_attempts=1,
+                interval=0.01,
+                previous_title="AC/DC - Back In Black",
+                uri="spotify:search:linkin+park",
+            )
+            is False
+        )
+        # TOCTOU guard: pausing to idle title must NOT count as track switch
+        idle_win = MagicMock()
+        idle_win.title = "Spotify Premium"
+        automator.is_spotify_playing = MagicMock(return_value=True)
+        automator.find_spotify_window = MagicMock(return_value=idle_win)
+        assert (
+            automator._wait_for_playback(
+                max_attempts=1,
+                interval=0.01,
+                previous_title="AC/DC - Back In Black",
+                uri="spotify:search:linkin+park",
+            )
+            is False
+        )
+
+
+def test_automator_failure_reasons_for_window_not_found_and_focus_stolen():
+    from core.execution.window_manager import WindowInfo
+
+    mock_wm = MagicMock()
+    automator = SpotifyAutomator(
+        config={},
+        window_manager=mock_wm,
+        tts_engine=MagicMock(),
+        cv_matcher=MagicMock(),
+    )
+
+    automator.find_spotify_window = MagicMock(return_value=None)
+    assert automator.spotify_click_play(click_type="search") is False
+    assert automator.last_failure_reason == "window_not_found"
+
+    spotify_win = MagicMock()
+    spotify_win._hWnd = 2002
+    spotify_win.title = "Spotify Premium"
+    spotify_win.width = 1200
+    spotify_win.height = 800
+    spotify_win.isMinimized = False
+    automator.find_spotify_window = MagicMock(return_value=spotify_win)
+    automator.activate_spotify_window = MagicMock(return_value=True)
+    mock_wm.find_processes.return_value = {5000}
+    mock_wm.get_foreground_window_info.return_value = WindowInfo(
+        hwnd=1001, pid=8888, executable="Code.exe", title="VS Code"
+    )
+    with patch("time.sleep"):
+        assert automator.spotify_click_play(click_type="search") is False
+    assert automator.last_failure_reason == "focus_stolen"
+
+
+def test_dispatcher_handle_media_retries_fallback_once_on_playback_failed():
+    from core.execution.dispatcher import ActionDispatcher
+
+    mock_automator = MagicMock()
+    mock_automator.last_failure_reason = None
+
+    step_executor = MagicMock()
+    step_executor._spotify_automator = mock_automator
+
+    dispatcher = ActionDispatcher(
+        config={"dry_run": {"enabled": False}},
+        step_executor=step_executor,
+        tts_engine=MagicMock(),
+        plan_builder=MagicMock(),
+    )
+
+    executed_plans = []
+
+    def fake_handle_plan(plan):
+        executed_plans.append(plan)
+        if len(executed_plans) == 1:
+            mock_automator.last_failure_reason = "playback_failed"
+            return False
+        return True
+
+    dispatcher.handle_plan = MagicMock(side_effect=fake_handle_plan)
+
+    res = dispatcher.handle_media(
+        {
+            "type": "media",
+            "action": "PLAY_QUERY",
+            "query": "ACDC",
+            "query_type": "entity",
+        },
+        raw_text="coloca ACDC",
+    )
+    assert res is True
+    assert len(executed_plans) == 2
+    assert executed_plans[0].steps[0].payload["target"] == "spotify:search:acdc"
+    assert (
+        executed_plans[1].steps[0].payload["target"]
+        == "spotify:user:spotify:collection"
+    )
+    assert executed_plans[1].steps[-1].payload["click_type"] == "playlist"
+
+    # Bounded to 1 retry even if fallback also fails
+    executed_plans.clear()
+
+    def always_fail(plan):
+        executed_plans.append(plan)
+        mock_automator.last_failure_reason = "playback_failed"
+        return False
+
+    dispatcher.handle_plan = MagicMock(side_effect=always_fail)
+    res2 = dispatcher.handle_media(
+        {
+            "type": "media",
+            "action": "PLAY_QUERY",
+            "query": "música pop",
+            "query_type": "mood",
+        }
+    )
+    assert res2 is False
+    assert len(executed_plans) == 2
+
+
+def test_dispatcher_handle_media_no_fallback_on_focus_stolen_or_dry_run_denied():
+    from core.execution.dispatcher import ActionDispatcher
+
+    mock_automator = MagicMock()
+    step_executor = MagicMock()
+    step_executor._spotify_automator = mock_automator
+
+    dispatcher = ActionDispatcher(
+        config={"dry_run": {"enabled": True, "bypass_for_safe_intents": False}},
+        step_executor=step_executor,
+        tts_engine=MagicMock(),
+        plan_builder=MagicMock(),
+    )
+
+    # Case 1: focus_stolen -> no fallback retry
+    def focus_stolen_plan(plan):
+        mock_automator.last_failure_reason = "focus_stolen"
+        return False
+
+    dispatcher.handle_plan = MagicMock(side_effect=focus_stolen_plan)
+    assert (
+        dispatcher.handle_media(
+            {
+                "type": "media",
+                "action": "PLAY_QUERY",
+                "query": "ACDC",
+                "query_type": "entity",
+            }
+        )
+        is False
+    )
+    assert dispatcher.handle_plan.call_count == 1
+
+    # Case 2: window_not_found -> no fallback retry
+    def window_missing_plan(plan):
+        mock_automator.last_failure_reason = "window_not_found"
+        return False
+
+    dispatcher.handle_plan = MagicMock(side_effect=window_missing_plan)
+    assert (
+        dispatcher.handle_media(
+            {
+                "type": "media",
+                "action": "PLAY_QUERY",
+                "query": "ACDC",
+                "query_type": "entity",
+            }
+        )
+        is False
+    )
+    assert dispatcher.handle_plan.call_count == 1
+
+    # Case 3: stale playback_failed + real handle_plan dry-run denial -> no fallback retry
+    mock_automator.last_failure_reason = "playback_failed"
+    real_dispatcher = ActionDispatcher(
+        config={"dry_run": {"enabled": True, "bypass_for_safe_intents": False}},
+        step_executor=step_executor,
+        tts_engine=MagicMock(),
+        plan_builder=MagicMock(),
+    )
+    real_dispatcher._confirm_dry_run = MagicMock(return_value=False)
+    real_dispatcher.execute_plan = MagicMock(return_value=True)
+    with patch("core.execution.dispatcher.history_manager.log_execution"):
+        assert (
+            real_dispatcher.handle_media(
+                {
+                    "type": "media",
+                    "action": "PLAY_QUERY",
+                    "query": "ACDC",
+                    "query_type": "entity",
+                }
+            )
+            is False
+        )
+    real_dispatcher._confirm_dry_run.assert_called_once()
+    real_dispatcher.execute_plan.assert_not_called()
+
+
+def test_dispatcher_dispatch_resolves_local_playlist_without_llm_and_logs_history():
+    from core.execution.dispatcher import ActionDispatcher
+
+    step_executor = MagicMock()
+    step_executor.execute_step.return_value = True
+    dispatcher = ActionDispatcher(
+        config={"dry_run": {"enabled": True, "bypass_for_safe_intents": True}},
+        step_executor=step_executor,
+        tts_engine=MagicMock(),
+        plan_builder=MagicMock(),
+    )
+
+    with (
+        patch("core.execution.dispatcher.llm_agent.process_instruction") as mock_llm,
+        patch("core.execution.dispatcher.history_manager.log_execution") as mock_hist,
+    ):
+        ok = dispatcher.dispatch("coloca musica de jogo no spotify")
+
+    assert ok is True
+    mock_llm.assert_not_called()
+    assert dispatcher.last_input_source == "local_media"
+    mock_hist.assert_called_once()
+    call_args = mock_hist.call_args[0]
+    assert call_args[1] == "local_media"
+    assert call_args[3] == "safe"
+
+
+def test_dispatcher_dispatch_passes_original_input_as_raw_text_on_llm_paraphrase():
+    from core.execution.dispatcher import ActionDispatcher
+
+    step_executor = MagicMock()
+    step_executor.execute_step.return_value = True
+    dispatcher = ActionDispatcher(
+        config={"dry_run": {"enabled": False}},
+        step_executor=step_executor,
+        tts_engine=MagicMock(),
+        plan_builder=MagicMock(),
+    )
+    executed_plans = []
+    dispatcher.handle_plan = MagicMock(
+        side_effect=lambda plan: executed_plans.append(plan) or True
+    )
+
+    # Extra token 'retro' bypasses Stage 2 full-coverage gate -> goes to LLM,
+    # which paraphrases 'jogo' into an unrelated phrase; handle_media recovers via last_input_text.
+    llm_payload = {
+        "type": "media",
+        "action": "PLAY_QUERY",
+        "query": "trilha sonora arcade",
+        "query_type": "mood",
+        "description": "Tocando trilha arcade",
+    }
+    with patch(
+        "core.execution.dispatcher.llm_agent.process_instruction",
+        return_value=llm_payload,
+    ):
+        ok = dispatcher.dispatch("coloca musica de jogo retro no spotify")
+
+    assert ok is True
+    assert len(executed_plans) == 1
+    assert executed_plans[0].steps[0].payload["target"].startswith("spotify:playlist:")
+    assert executed_plans[0].steps[-1].payload["click_type"] == "playlist"
+
+
+def test_dispatcher_dispatch_stage2_failure_or_denial_does_not_fall_through_to_llm():
+    from core.execution.dispatcher import ActionDispatcher
+
+    dispatcher = ActionDispatcher(
+        config={"dry_run": {"enabled": True, "bypass_for_safe_intents": False}},
+        step_executor=MagicMock(),
+        tts_engine=MagicMock(),
+        plan_builder=MagicMock(),
+    )
+    dispatcher._confirm_dry_run = MagicMock(return_value=False)
+
+    with (
+        patch("core.execution.dispatcher.llm_agent.process_instruction") as mock_llm,
+        patch("core.execution.dispatcher.history_manager.log_execution"),
+    ):
+        ok = dispatcher.dispatch("coloca musica de jogo no spotify")
+
+    assert ok is False
+    dispatcher._confirm_dry_run.assert_called_once()
+    mock_llm.assert_not_called()

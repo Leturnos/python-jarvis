@@ -312,7 +312,9 @@ def test_dispatcher_dispatch_media(mock_resolve, mock_process):
 
     result = dispatcher.dispatch("tocar lofi")
     assert result is True
-    dispatcher.handle_media.assert_called_once_with(mock_process.return_value)
+    dispatcher.handle_media.assert_called_once_with(
+        mock_process.return_value, raw_text="tocar lofi"
+    )
 
 
 @patch(
@@ -379,7 +381,9 @@ def test_worker_voice_media_flow(mock_resolve, mock_process):
 
     success = _handle_llm(job, dispatcher, notifier)
     assert success is True
-    dispatcher.handle_media.assert_called_once_with(media_payload)
+    dispatcher.handle_media.assert_called_once_with(
+        media_payload, raw_text="tocar bohemian rhapsody"
+    )
 
 
 @patch("core.media.resolver.MediaResolver.resolve_intent")

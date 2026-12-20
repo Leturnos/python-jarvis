@@ -478,10 +478,12 @@ class LLMAgent:
             "description": "Tocando sua música"
         }}
         Valores de 'action' para mídia: PLAY_QUERY, PLAY, PAUSE, NEXT, PREV. (Para buscas/pedidos, use sempre PLAY_QUERY com o campo 'query').
+        Regras para 'query' em PLAY_QUERY:
+        - Mantenha literalmente as palavras-chave originais do usuário no campo 'query', SEM parafrasear nem trocar termos por sinônimos (ex.: mantenha "música de jogo", NÃO reescreva para "música de videogame").
         O campo 'query_type' é obrigatório para PLAY_QUERY:
-        - "entity": Bandas, artistas, álbuns específicos (ex: "Linkin Park", "Thriller").
-        - "mood": Humores, atividades, intenções abstratas (ex: "música alegre", "para estudar").
-        - "mixed": Uma mistura dos dois (ex: "rock animado", "lofi triste").
+        - "entity": Bandas, artistas, álbuns ou músicas específicas (ex: "ACDC", "Linkin Park", "Bohemian Rhapsody").
+        - "mood": Humores, atividades, gêneros musicais ou pedidos genéricos (ex: "música de jogo", "música pop", "música alegre", "para estudar", "música").
+        - "mixed": Uma mistura de gênero/artista com humor (ex: "rock animado", "lofi triste").
 
         4. Se for uma CHAMADA DE FERRAMENTA (consultas especializadas, pesquisas, cálculos, clima, cotações, git, vídeos do YouTube):
         {{

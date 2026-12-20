@@ -37,6 +37,21 @@ def _call_dispatcher(
     return bool(cls_method(dispatcher, *args, **kwargs))
 
 
+def _call_dispatcher_optional(
+    dispatcher: Any, method_name: str, *args: Any, **kwargs: Any
+) -> bool | None:
+    """Invokes a dispatcher method returning bool | None without coercing None to False."""
+    from core.execution.dispatcher import ActionDispatcher  # noqa: PLC0415
+
+    if isinstance(dispatcher, ActionDispatcher):
+        method = getattr(dispatcher, method_name)
+        res = method(*args, **kwargs)
+    else:
+        cls_method = getattr(ActionDispatcher, method_name)
+        res = cls_method(dispatcher, *args, **kwargs)
+    return None if res is None else bool(res)
+
+
 def _should_notify_voice_progress(dispatcher: Any) -> bool:
     """Returns True only when intermediate voice progress toasts are enabled."""
     cfg = getattr(dispatcher, "config", None)
@@ -151,6 +166,13 @@ def _handle_llm(job: Job, dispatcher: Any, notifier: Any) -> bool:
         dispatcher.handle_dynamic(action_config)
         return True
 
+    # 2b. Local Curated Spotify Playlist Match (before LLM)
+    local_playlist_result = _call_dispatcher_optional(
+        dispatcher, "try_handle_local_playlist", job.payload_text
+    )
+    if local_playlist_result is not None:
+        return local_playlist_result
+
     # 3. LLM Fallback (Technical Error aware)
     tts_engine = getattr(dispatcher, "tts_engine", None)
     if tts_engine is not None and hasattr(tts_engine, "warmup_async"):
@@ -179,7 +201,9 @@ def _handle_llm(job: Job, dispatcher: Any, notifier: Any) -> bool:
             notifier=notifier,
         )
     elif action_json.get("type") == "media":
-        return _call_dispatcher(dispatcher, "handle_media", action_json)
+        return _call_dispatcher(
+            dispatcher, "handle_media", action_json, raw_text=job.payload_text
+        )
     elif action_json.get("intent") in ["replay", "create_macro"]:
         matched_intent = action_json.get("intent")
         job_type = (

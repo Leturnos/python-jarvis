@@ -1,9 +1,11 @@
 import ctypes
 import ctypes.wintypes
 import os
+import re
 import time
 from collections import namedtuple
 from typing import Any
+from urllib.parse import unquote_plus
 
 import cv2
 import numpy as np
@@ -17,6 +19,7 @@ from core.audio.tts_engine import TTSEngine
 from core.execution.window_manager import WindowManager
 from core.infra.logger_config import logger
 from core.media.cv_matcher import TemplateMatcher
+from core.media.nlp import _fold_accents
 from core.shared.constants import AppRegistry, SpotifyCV, Timing
 from core.shared.utils import get_resources_dir
 
@@ -35,6 +38,7 @@ class SpotifyAutomator:
         self.window_manager = window_manager
         self.tts_engine = tts_engine
         self.cv_matcher = cv_matcher
+        self.last_failure_reason: str | None = None
 
     @property
     def spotify_conf(self) -> dict[str, Any]:
@@ -111,17 +115,61 @@ class SpotifyAutomator:
             logger.error(f"Error activating Spotify window: {e}")
             return False
 
+    @staticmethod
+    def _is_idle_window_title(title: str | None) -> bool:
+        if not title:
+            return True
+        return title.lower().strip() in AppRegistry.SPOTIFY_WINDOW_TITLES
+
+    @staticmethod
+    def _title_matches_uri_query(title: str, uri: str | None) -> bool:
+        """Checks if Spotify's current track title already matches a spotify:search: URI query."""
+        if not title or not uri or not uri.lower().startswith("spotify:search:"):
+            return False
+        raw_query = unquote_plus(uri.split(":", 2)[2])
+        folded_title = _fold_accents(title.lower())
+        collapsed_title = re.sub(r"[^a-z0-9]+", "", folded_title)
+        query_tokens = [
+            tok
+            for tok in re.findall(r"\b\w+\b", _fold_accents(raw_query.lower()))
+            if tok != "playlist" and len(tok) >= 2
+        ]
+        if not query_tokens:
+            return False
+        return all(
+            tok in folded_title or tok in collapsed_title for tok in query_tokens
+        )
+
     def is_spotify_playing(self) -> bool:
         win = self.find_spotify_window()
         if not win or not win.title:
             return False
-        return win.title.lower().strip() not in AppRegistry.SPOTIFY_WINDOW_TITLES
+        return not self._is_idle_window_title(win.title)
 
-    def _wait_for_playback(self, max_attempts: int = 3, interval: float = 0.5) -> bool:
-        """Polls for playback confirmation, accommodating track buffering latency."""
+    def _wait_for_playback(
+        self,
+        max_attempts: int = 3,
+        interval: float = 0.5,
+        previous_title: str | None = None,
+        uri: str | None = None,
+    ) -> bool:
+        """Polls for playback confirmation, verifying track change when Spotify was already playing."""
         for _ in range(max_attempts):
             time.sleep(interval)
-            if self.is_spotify_playing():
+            if not self.is_spotify_playing():
+                continue
+            if previous_title is None:
+                return True
+            win = self.find_spotify_window()
+            current_title = (win.title or "").strip() if win else ""
+            if (
+                current_title
+                and not self._is_idle_window_title(current_title)
+                and (
+                    current_title != previous_title
+                    or self._title_matches_uri_query(current_title, uri)
+                )
+            ):
                 return True
         return False
 
@@ -281,11 +329,21 @@ class SpotifyAutomator:
     def spotify_click_play(
         self, click_type: str = "search", uri: str | None = None
     ) -> bool:
+        self.last_failure_reason = None
         win = self.find_spotify_window(timeout=8.0)
         if not win:
             logger.warning("Spotify window not found.")
+            self.last_failure_reason = "window_not_found"
             return False
         try:
+            initial_title = (
+                win.title.strip()
+                if isinstance(getattr(win, "title", None), str)
+                else ""
+            )
+            previous_title = (
+                None if self._is_idle_window_title(initial_title) else initial_title
+            )
             try:
                 if win.isMinimized:
                     win.restore()
@@ -294,6 +352,7 @@ class SpotifyAutomator:
                 logger.warning(f"Failed to restore Spotify window: {ex}")
 
             if not self.activate_spotify_window():
+                self.last_failure_reason = "focus_stolen"
                 return False
 
             time.sleep(Timing.POST_FOCUS_RENDER_SLEEP)
@@ -307,6 +366,7 @@ class SpotifyAutomator:
                     logger.warning(
                         f"Foreground window '{fg_win.title}' (pid={fg_win.pid}) is not Spotify. Aborting click."
                     )
+                    self.last_failure_reason = "focus_stolen"
                     return False
 
             try:
@@ -459,7 +519,9 @@ class SpotifyAutomator:
                                 top + initial_pos.top + initial_pos.height // 2
                             )
                             pyautogui.click(click_x, click_y)
-                            if self._wait_for_playback():
+                            if self._wait_for_playback(
+                                previous_title=previous_title, uri=uri
+                            ):
                                 return True
                 except Exception as ex:
                     logger.warning(f"Fast-path green button search error: {ex}")
@@ -607,14 +669,19 @@ class SpotifyAutomator:
 
                 if play_pos:
                     pyautogui.click(play_pos[0], play_pos[1])
-                    if self._wait_for_playback():
+                    if self._wait_for_playback(previous_title=previous_title, uri=uri):
                         return True
 
                 # 5. Direct Card Click and Playlist Fallback Chain
                 pyautogui.click(hover_x, hover_y)
                 time.sleep(Timing.AUTOPLAY_CLICK_DELAY)
-                return self.spotify_click_play(click_type="playlist", uri=uri)
-            return True
+                chained_ok = self.spotify_click_play(click_type="playlist", uri=uri)
+                if not chained_ok:
+                    return False
+                if self._wait_for_playback(previous_title=previous_title, uri=uri):
+                    return True
+                self.last_failure_reason = "playback_failed"
+                return False
         except Exception as e:
             logger.error(f"Error executing Spotify click and play ({click_type}): {e}")
             return False

@@ -764,3 +764,128 @@ def test_worker_walks_nested_cause_chain_for_auth_error() -> None:
 
     found = _find_exception_in_chain(outer, (LLMAuthenticationError,))
     assert found is root_auth
+
+
+@patch("core.execution.worker.resolver")
+@patch("core.execution.worker.llm_agent")
+def test_handle_llm_resolves_curated_playlist_locally_without_llm(
+    mock_llm: MagicMock,
+    mock_resolver: MagicMock,
+    mock_dispatcher: MagicMock,
+    mock_notifier: MagicMock,
+) -> None:
+    """Verifies curated Spotify playlist requests resolve locally in Stage 2 without calling LLM."""
+    mock_resolver.resolve.return_value = None
+    mock_dispatcher.handle_plan.return_value = True
+    job = Job(
+        type=JobType.LLM_DYNAMIC,
+        payload=b"",
+        payload_text="coloca musica de jogo no spotify",
+    )
+
+    result = _handle_llm(job, mock_dispatcher, mock_notifier)
+
+    assert result is True
+    mock_llm.process_instruction.assert_not_called()
+    mock_dispatcher.handle_plan.assert_called_once()
+    assert mock_dispatcher.last_input_source == "local_media"
+    plan = mock_dispatcher.handle_plan.call_args[0][0]
+    assert plan.steps[0].payload["target"].startswith("spotify:playlist:")
+    assert plan.steps[-1].payload["click_type"] == "playlist"
+
+
+@patch("core.execution.worker.resolver")
+@patch("core.execution.worker.llm_agent")
+def test_handle_llm_does_not_intercept_artist_or_non_music_and_passes_raw_text(
+    mock_llm: MagicMock,
+    mock_resolver: MagicMock,
+    mock_dispatcher: MagicMock,
+    mock_notifier: MagicMock,
+) -> None:
+    """Verifies artist requests bypass Stage 2 local playlist matching and pass raw_text to handle_media."""
+    mock_resolver.resolve.return_value = None
+    mock_dispatcher.handle_plan.return_value = True
+    mock_llm.process_instruction.return_value = {
+        "type": "media",
+        "action": "PLAY_QUERY",
+        "query": "ACDC",
+        "query_type": "entity",
+        "description": "Tocando ACDC",
+    }
+    job = Job(
+        type=JobType.LLM_DYNAMIC,
+        payload=b"",
+        payload_text="coloca ACDC",
+    )
+
+    result = _handle_llm(job, mock_dispatcher, mock_notifier)
+
+    assert result is True
+    mock_llm.process_instruction.assert_called_once()
+    mock_dispatcher.handle_plan.assert_called_once()
+    plan = mock_dispatcher.handle_plan.call_args[0][0]
+    assert plan.steps[0].payload["target"] == "spotify:search:acdc"
+    assert plan.steps[-1].payload["click_type"] == "search"
+
+
+@patch("core.execution.worker.resolver")
+@patch("core.execution.worker.llm_agent")
+def test_handle_llm_stage2_failure_does_not_fall_through_to_llm(
+    mock_llm: MagicMock,
+    mock_resolver: MagicMock,
+    mock_dispatcher: MagicMock,
+    mock_notifier: MagicMock,
+) -> None:
+    """Verifies a Stage 2 local playlist hit returning False stops without calling LLM."""
+    mock_resolver.resolve.return_value = None
+    mock_dispatcher.handle_plan.return_value = False
+    job = Job(
+        type=JobType.LLM_DYNAMIC,
+        payload=b"",
+        payload_text="coloca musica de jogo no spotify",
+    )
+
+    result = _handle_llm(job, mock_dispatcher, mock_notifier)
+
+    assert result is False
+    mock_dispatcher.handle_plan.assert_called_once()
+    mock_llm.process_instruction.assert_not_called()
+
+
+@patch("core.execution.worker.resolver")
+@patch("core.execution.worker.llm_agent")
+def test_handle_llm_forwards_raw_text_explicitly_for_paraphrased_mood(
+    mock_llm: MagicMock,
+    mock_resolver: MagicMock,
+    mock_dispatcher: MagicMock,
+    mock_notifier: MagicMock,
+) -> None:
+    """Verifies _handle_llm passes raw_text explicitly so concurrent last_input_text mutation cannot break recovery."""
+    mock_resolver.resolve.return_value = None
+    mock_dispatcher.handle_plan.return_value = True
+
+    def llm_with_concurrent_overwrite(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        # Simulate another thread overwriting last_input_text during LLM latency
+        mock_dispatcher.last_input_text = "unrelated command"
+        return {
+            "type": "media",
+            "action": "PLAY_QUERY",
+            "query": "trilha sonora arcade",
+            "query_type": "mood",
+            "description": "Tocando trilha arcade",
+        }
+
+    mock_llm.process_instruction.side_effect = llm_with_concurrent_overwrite
+    job = Job(
+        type=JobType.LLM_DYNAMIC,
+        payload=b"",
+        payload_text="coloca musica de jogo retro no spotify",
+    )
+
+    result = _handle_llm(job, mock_dispatcher, mock_notifier)
+
+    assert result is True
+    mock_dispatcher.handle_plan.assert_called_once()
+    plan = mock_dispatcher.handle_plan.call_args[0][0]
+    assert plan.steps[0].payload["target"].startswith("spotify:playlist:")
+    assert plan.steps[-1].payload["click_type"] == "playlist"

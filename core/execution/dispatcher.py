@@ -846,8 +846,90 @@ class ActionDispatcher:
             self._active_tool_replay = None
         return True
 
+    @staticmethod
+    def _build_media_execution_plan(
+        resolved_plan: Any,
+        *,
+        intent_name: str,
+        explanation: str,
+    ) -> ExecutionPlan:
+        """Wraps a ResolvedMediaPlan into an ExecutionPlan with Spotify autoplay steps."""
+        from core.media.models import AutoplayStrategy  # noqa: PLC0415
+
+        plan = ExecutionPlan(
+            intent=intent_name,
+            explanation=explanation,
+            steps=list(resolved_plan.steps),
+            global_risk=RiskLevel.SAFE,
+        )
+        uri = (
+            resolved_plan.steps[0].payload.get("target")
+            if resolved_plan.steps
+            else None
+        )
+        if resolved_plan.strategy == AutoplayStrategy.TAB_ENTER:
+            plan.steps.append(
+                ExecutionStep(
+                    type=StepType.SPOTIFY_CLICK_PLAY,
+                    payload={"click_type": "search", "uri": uri},
+                    description="Spotify Click & Play Autoplay (Search)",
+                )
+            )
+        elif resolved_plan.strategy == AutoplayStrategy.MEDIA_KEY:
+            plan.steps.append(
+                ExecutionStep(
+                    type=StepType.SPOTIFY_CLICK_PLAY,
+                    payload={"click_type": "playlist", "uri": uri},
+                    description="Spotify Click & Play Autoplay (Playlist)",
+                )
+            )
+        return plan
+
     @_serialized_execution
-    def handle_media(self, action_json: dict[str, Any]) -> bool:
+    def try_handle_local_playlist(self, text: str) -> bool | None:
+        """Resolves and executes curated Spotify playlists locally before LLM invocation.
+
+        Returns:
+            None when Stage 2 does not match (caller should proceed to Stage 3 LLM).
+            True/False execution result when Stage 2 matched (caller must not fall through to LLM).
+        """
+        from core.media.models import ResolvedMediaPlan  # noqa: PLC0415
+        from core.media.providers.spotify import SpotifyProvider  # noqa: PLC0415
+        from core.media.resolver import MediaResolver  # noqa: PLC0415
+
+        if not SpotifyProvider.passes_local_music_gate(text):
+            return None
+
+        resolver_obj = MediaResolver()
+        resolved_plan = resolver_obj.try_resolve_local_playlist(text)
+        if not isinstance(resolved_plan, ResolvedMediaPlan):
+            return None
+
+        uri = (
+            resolved_plan.steps[0].payload.get("target")
+            if resolved_plan.steps
+            else None
+        )
+        logger.info(
+            "Local curated playlist matched before LLM: text='%s' playlist_key=%s score=%.2f uri=%s",
+            text,
+            resolved_plan.playlist_key,
+            resolved_plan.confidence,
+            uri,
+        )
+        self.last_input_source = "local_media"
+        self.last_confidence = resolved_plan.confidence
+        plan = ActionDispatcher._build_media_execution_plan(
+            resolved_plan,
+            intent_name="PLAY_QUERY",
+            explanation=f"Tocando playlist {resolved_plan.playlist_key or 'Spotify'}",
+        )
+        return self.handle_plan(plan)
+
+    @_serialized_execution
+    def handle_media(
+        self, action_json: dict[str, Any], raw_text: str | None = None
+    ) -> bool:
         """Resolves and dispatches media automation plans (Spotify and OS Media)."""
         from core.media.models import (  # noqa: PLC0415
             AutoplayStrategy,
@@ -873,8 +955,21 @@ class ActionDispatcher:
             except ValueError:
                 q_type = QueryType.MIXED
 
+        effective_raw_text = (
+            raw_text
+            if raw_text is not None
+            else (
+                self.last_input_text
+                if isinstance(getattr(self, "last_input_text", None), str)
+                and self.last_input_text != "N/A"
+                else None
+            )
+        )
         m_intent = MediaIntent(
-            action=m_action, query=action_json.get("query"), query_type=q_type
+            action=m_action,
+            query=action_json.get("query"),
+            query_type=q_type,
+            raw_text=effective_raw_text,
         )
 
         resolver_obj = MediaResolver()
@@ -884,36 +979,40 @@ class ActionDispatcher:
             self.tts_engine.speak("Desculpe, não consegui preparar a mídia.")
             return False
 
-        plan = ExecutionPlan(
-            intent=action_json.get("action", "media"),
+        plan = ActionDispatcher._build_media_execution_plan(
+            resolved_plan,
+            intent_name=action_json.get("action", "media"),
             explanation=action_json.get("description", "Ação de mídia"),
-            steps=resolved_plan.steps,
-            global_risk=RiskLevel.SAFE,
         )
 
-        uri = (
-            resolved_plan.steps[0].payload.get("target")
-            if resolved_plan.steps
-            else None
-        )
-        if resolved_plan.strategy == AutoplayStrategy.TAB_ENTER:
-            plan.steps.append(
-                ExecutionStep(
-                    type=StepType.SPOTIFY_CLICK_PLAY,
-                    payload={"click_type": "search", "uri": uri},
-                    description="Spotify Click & Play Autoplay (Search)",
-                )
-            )
-        elif resolved_plan.strategy == AutoplayStrategy.MEDIA_KEY:
-            plan.steps.append(
-                ExecutionStep(
-                    type=StepType.SPOTIFY_CLICK_PLAY,
-                    payload={"click_type": "playlist", "uri": uri},
-                    description="Spotify Click & Play Autoplay (Playlist)",
-                )
-            )
+        # Clear any stale SpotifyAutomator failure reason before executing the plan
+        step_exec = getattr(self, "step_executor", None)
+        automator = getattr(step_exec, "_spotify_automator", None)
+        if automator is not None:
+            automator.last_failure_reason = None
 
-        return self.handle_plan(plan)
+        plan_ok = self.handle_plan(plan)
+        if not plan_ok and resolved_plan.strategy == AutoplayStrategy.TAB_ENTER:
+            automator = getattr(step_exec, "_spotify_automator", None)
+            failure_reason = (
+                getattr(automator, "last_failure_reason", None)
+                if automator is not None
+                else None
+            )
+            if automator is not None and failure_reason == "playback_failed":
+                logger.warning(
+                    "Spotify search playback failed; falling back to fallback_playlist (Liked Songs)."
+                )
+                automator.last_failure_reason = None
+                fallback_resolved = resolver_obj.resolve_fallback()
+                fallback_plan = ActionDispatcher._build_media_execution_plan(
+                    fallback_resolved,
+                    intent_name="fallback_playlist",
+                    explanation="Fallback para Músicas Curtidas no Spotify",
+                )
+                return self.handle_plan(fallback_plan)
+
+        return plan_ok
 
     def handle_local_media_command(self, intent_name: str) -> bool:
         """Executes instantaneous OS-level media control commands without LLM."""
@@ -1001,7 +1100,12 @@ class ActionDispatcher:
                 self.handle_dynamic(action_config)
                 return True
 
-            # LLM Fallback
+            # Stage 2: Local Curated Spotify Playlist Match (before LLM)
+            local_playlist_result = self.try_handle_local_playlist(text)
+            if local_playlist_result is not None:
+                return local_playlist_result
+
+            # Stage 3: LLM Fallback
             if hasattr(self.tts_engine, "warmup_async"):
                 self.tts_engine.warmup_async()
             state_manager.set_state(JarvisState.THINKING)
@@ -1011,7 +1115,7 @@ class ActionDispatcher:
                 if res_type == "tool_call":
                     return self.handle_tool_call(text, llm_res)
                 elif res_type == "media":
-                    return self.handle_media(llm_res)
+                    return self.handle_media(llm_res, raw_text=text)
                 elif res_type == "action":
                     if llm_res.get("intent") == "replay":
                         return self.replay_last_command()

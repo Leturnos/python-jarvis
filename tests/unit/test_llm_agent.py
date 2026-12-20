@@ -461,3 +461,28 @@ def test_plan_action_steps_skipped_for_system_intents(monkeypatch):
     result = agent.process_instruction("vá descansar")
     assert result["intent"] == "sleep"
     plan_mock.assert_not_called()
+
+
+def test_media_prompt_instructs_preserving_user_keywords_verbatim(monkeypatch):
+    from unittest.mock import MagicMock
+
+    captured_prompts: list[str] = []
+
+    def fake_execute(prompt):
+        captured_prompts.append(prompt)
+        return MagicMock(
+            content='{"type":"media","action":"PLAY_QUERY","query":"música pop","query_type":"mood","description":"Tocando pop"}',
+            usage={"total_tokens": 15},
+        )
+
+    agent = LLMAgent()
+    monkeypatch.setattr(agent, "_execute_with_fallback", fake_execute)
+    monkeypatch.setattr("core.ai.llm_agent.llm_cache.get", lambda _q: None)
+    monkeypatch.setattr("core.ai.llm_agent.llm_cache.set", lambda _q, _r: None)
+
+    agent.process_instruction("coloca música pop no spotify")
+    assert len(captured_prompts) == 1
+    prompt_text = captured_prompts[0]
+    assert "preserve" in prompt_text.lower() or "mantenha" in prompt_text.lower()
+    assert "música de jogo" in prompt_text
+    assert "música pop" in prompt_text
