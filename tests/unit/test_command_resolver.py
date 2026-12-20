@@ -154,3 +154,40 @@ def test_resolver_sleep_and_mute_commands(resolver):
     assert res_mute is not None
     assert res_mute.intent_name == "mute"
     assert res_mute.is_system is True
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "tocar música pop",
+        "toca musica pop",
+        "tocar musica feliz",
+        "toca musica calma",
+        "tocar musica triste",
+        "tocar música rock",
+    ],
+)
+def test_resolver_does_not_swallow_music_queries_as_media_play(resolver, query):
+    assert resolver.resolve(query) is None
+
+
+@pytest.mark.parametrize(
+    "command,expected_intent",
+    [
+        ("tocar musica", "media_play"),
+        ("tocar música", "media_play"),
+        ("tocar a musica", "media_play"),
+        ("play", "media_play"),
+        ("pausar música", "media_pause"),
+        ("próxima música", "media_next"),
+        ("pular a música", "media_next"),
+        ("pular a musica", "media_next"),
+        ("avancar a musica", "media_next"),
+        ("musica anterior", "media_prev"),
+    ],
+)
+def test_resolver_preserves_transport_media_aliases(resolver, command, expected_intent):
+    res = resolver.resolve(command)
+    assert res is not None
+    assert res.intent_name == expected_intent
+    assert res.is_system is True

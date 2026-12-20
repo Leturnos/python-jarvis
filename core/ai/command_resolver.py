@@ -125,7 +125,18 @@ class CommandResolver:
         # Stage 2: Fuzzy Match
         best_match = None
         highest_ratio = 0.0
+        media_articles = {"a", "o", "as", "os"}
+        input_content_words = [
+            w for w in normalized.split("_") if w and w not in media_articles
+        ]
         for cmd in available_commands:
+            candidate_intent = available_commands_map[cmd]
+            if candidate_intent.startswith("media_"):
+                cmd_content_words = [
+                    w for w in cmd.split("_") if w and w not in media_articles
+                ]
+                if len(input_content_words) > len(cmd_content_words):
+                    continue
             ratio = SequenceMatcher(None, normalized, cmd).ratio()
             if ratio > highest_ratio:
                 highest_ratio = ratio
