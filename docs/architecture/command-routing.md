@@ -20,7 +20,11 @@ flowchart TD
     
     STAGE2 -- "replay" --> SYS_REPLAY["🔁 Repete Último Comando<br/>(HistoryManager)"]
     STAGE2 -- "create_macro" --> SYS_MACRO["💾 Criação de Macro<br/>(MacroManager)"]
-    STAGE2 -- "Não" --> STAGE3["3. LLM Fallback<br/><code>LiteLLMProvider</code>"]
+    STAGE2 -- "media_*" --> SYS_MEDIA["⏯️ Controles de Mídia OS<br/>(play/pause/next/prev)"]
+    STAGE2 -- "Não" --> STAGE2B{"2b. Playlist Local?<br/>(playlists.json + NLP)"}
+
+    STAGE2B -- "Match curado (100% cobertura)" --> LOCAL_SPOTIFY["🎵 Abre Playlist Spotify<br/>(sem chamar LLM)"]
+    STAGE2B -- "Não" --> STAGE3["3. LLM Fallback<br/><code>LiteLLMProvider</code>"]
     
     STAGE3 --> CACHE_CHECK{"Cache Hit?<br/><code>SQLiteCache</code>"}
     CACHE_CHECK -- "Sim" --> JSON_ACTION["📋 Plano / Ação Estruturada"]
@@ -70,13 +74,18 @@ O [`CommandResolver`](../../core/ai/command_resolver.py) carrega dinamicamente t
 
 ---
 
-### 3. Estágio 2: Comandos Especiais do Sistema
-O resolver possui um conjunto de frases reservadas (`SYSTEM_ALIASES`) para acionar recursos de metagestão do próprio Jarvis:
+### 3. Estágio 2: Comandos Especiais do Sistema e Playlists Locais (`playlists.json`)
+O resolver possui um conjunto de frases reservadas (`SYSTEM_ALIASES`) para acionar recursos de metagestão do próprio Jarvis e controles básicos de mídia (`media_pause`, `media_play`, `media_next`, `media_prev`):
 
 - **`replay`** (*"faz de novo"*, *"repetir"*, *"repete"*, *"de novo"*):
   - Consulta o banco [`core/persistence/history_db.py`](../../core/persistence/history_db.py) buscando a última ação executada com sucesso e a redispara.
 - **`create_macro`** (*"salvar como macro"*, *"criar macro"*, *"gravar sequencia"*):
   - Inicia o fluxo do [`core/plugins/macro_manager.py`](../../core/plugins/macro_manager.py), agregando as últimas ações do histórico e gerando uma macro declarativa em YAML.
+- **Aliases `media_*`:** o match fuzzy não captura frases com palavras extras além do alias (evitando que *"tocar música pop"* ou *"tocar música feliz"* sejam interceptados como tecla `Play/Pause`).
+- **Estágio 2b — Playlists Curadas Locais (`ActionDispatcher.try_handle_local_playlist`):**
+  - Quando o `CommandResolver` retorna `None`, tanto a voz (`worker.py`) quanto a Paleta de Comandos (`dispatcher.dispatch`) verificam o catálogo `%APPDATA%\Jarvis\data\media\playlists.json` **antes** da LLM.
+  - Exige guardrails estritos (verbo de reprodução, contexto musical, ausência de outras plataformas ou palavras de volume/pergunta e 100% de cobertura dos tokens relevantes) para evitar falsos positivos em artistas ou comandos não musicais.
+  - Se houver match, abre diretamente a playlist curada no Spotify (`source = "local_media"`, `RiskLevel.SAFE`) com latência de milissegundos e sem consumo de tokens.
 
 ---
 
@@ -104,5 +113,6 @@ Se o comando não foi resolvido localmente, ele é submetido ao pipeline de IA e
 | **Match Exato** | Hash Map Lookup | < 1 ms | ❌ Não | Zero |
 | **Match Fuzzy** | SequenceMatcher | 2 - 5 ms | ❌ Não | Zero |
 | **Comandos do Sistema** | SQLite Query (History) | 5 - 15 ms | ❌ Não | Zero |
+| **Playlist Local (`playlists.json`)** | NLPProcessor + Gate Musical | 1 - 5 ms | ❌ Não | Zero |
 | **LLM Cache Hit** | SQLite SHA-256 Lookup | 5 - 10 ms | ❌ Não | Zero |
 | **LLM Cloud Call** | LiteLLM API | 800 - 2500 ms | 🌐 Sim | Consome tokens de API |
