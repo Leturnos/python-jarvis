@@ -30,6 +30,7 @@ class MediaIntent:
     query: str | None = None
     query_type: QueryType | None = None
     provider_hint: str | None = None
+    raw_text: str | None = None
 
 
 @dataclass

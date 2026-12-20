@@ -13,6 +13,14 @@ class MediaResolver:
     def __init__(self) -> None:
         self.spotify = SpotifyProvider()
 
+    def try_resolve_local_playlist(self, text: str) -> ResolvedMediaPlan | None:
+        """Attempts local pre-LLM curated playlist resolution via SpotifyProvider."""
+        return self.spotify.resolve_local_text(text)
+
+    def resolve_fallback(self) -> ResolvedMediaPlan:
+        """Returns the Spotify fallback playlist plan (Liked Songs)."""
+        return self.spotify.resolve_fallback()
+
     def resolve_intent(self, intent: MediaIntent) -> ResolvedMediaPlan | None:
         if intent.action == MediaAction.PLAY_QUERY:
             return self.spotify.resolve(intent)
