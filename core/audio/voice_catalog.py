@@ -81,9 +81,13 @@ class VoicePreset:
     dsp_profile: str  # "none" | "natural" | "jarvis_mk3" | "friday_mk50"
     sample_text: str
     model_asset: VoiceModelAsset | None = None
-    # Some community checkpoints vocalize the "." token as an audible burst;
-    # replacing it with a cleanly-decaying punctuation token avoids clipped endings.
+    # Some community checkpoints vocalize terminal punctuation (".", "!", "?", "...")
+    # or abrupt endings as audible bursts; normalizing them to a cleanly-decaying
+    # token avoids clipped endings.
     period_phoneme_substitute: str | None = None
+    # Optional per-voice VITS inference noise overrides (defaults to 0.333 when None).
+    noise_scale: float | None = None
+    noise_w: float | None = None
 
 
 # Immutable model assets (1-to-1 per neural voice preset so each voice installs/cleans up independently)
@@ -225,6 +229,8 @@ VOICE_CATALOG: tuple[VoicePreset, ...] = (
         sample_text="Mantenha a calma. Estou pronta para ajudar no seu fluxo de trabalho.",
         model_asset=MODEL_ASSETS["sage"],
         period_phoneme_substitute=":",
+        noise_scale=0.55,
+        noise_w=0.50,
     ),
     VoicePreset(
         voice_id="piper_faber",

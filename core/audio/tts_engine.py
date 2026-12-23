@@ -43,6 +43,10 @@ except Exception as e:
     logger.debug(f"Failed to configure espeakng library paths: {e}")
 
 
+_DEFAULT_VITS_NOISE_SCALE: float = 0.333
+_DEFAULT_VITS_NOISE_W: float = 0.333
+
+
 @dataclass(frozen=True)
 class _PreparedUtterance:
     """Synthesized (or SAPI5-deferred) speech item ready for playback."""
@@ -144,10 +148,11 @@ class TTSEngine:
     def trim_pcm_silence(
         pcm_int16: NDArray[np.int16],
         sample_rate: int,
-        threshold: int = 250,
+        threshold: int = 120,
         margin_ms: float = 25.0,
+        tail_margin_ms: float | None = None,
     ) -> NDArray[np.int16]:
-        """Trims leading/trailing silence from synthesized PCM while keeping a safety margin."""
+        """Trims leading/trailing silence from synthesized PCM while keeping safety margins."""
         if pcm_int16.size == 0 or sample_rate <= 0:
             return pcm_int16
 
@@ -155,10 +160,25 @@ class TTSEngine:
         if active_indices.size == 0:
             return pcm_int16
 
-        margin_samples = max(0, int(round((margin_ms / 1000.0) * sample_rate)))
-        start = max(0, int(active_indices[0]) - margin_samples)
-        end = min(pcm_int16.size, int(active_indices[-1]) + 1 + margin_samples)
+        lead_samples = max(0, int(round((margin_ms / 1000.0) * sample_rate)))
+        effective_tail_ms = margin_ms if tail_margin_ms is None else tail_margin_ms
+        tail_samples = max(0, int(round((effective_tail_ms / 1000.0) * sample_rate)))
+        start = max(0, int(active_indices[0]) - lead_samples)
+        end = min(pcm_int16.size, int(active_indices[-1]) + 1 + tail_samples)
         return pcm_int16[start:end]
+
+    @staticmethod
+    def _normalize_phoneme_punctuation(
+        phonemes_str: str, substitute: str | None
+    ) -> str:
+        """Replaces sentence-ending punctuation with a clean-decay token for unstable checkpoints."""
+        cleaned = phonemes_str.strip()
+        if not substitute or not cleaned:
+            return cleaned
+        normalized = re.sub(r"[.!?…]+", substitute, cleaned)
+        if not normalized.endswith((substitute, ",", ";")):
+            normalized = f"{normalized}{substitute}"
+        return normalized
 
     def _warm_espeak_if_needed(self, espeak_voice: str = "pt-br") -> None:
         """Initializes the espeak-ng native library once to avoid first-utterance cold delay."""
@@ -322,10 +342,9 @@ class TTSEngine:
         phonemes_str = str(phonemes).strip() if phonemes else ""
         if not phonemes_str:
             return None
-        if preset.period_phoneme_substitute:
-            phonemes_str = phonemes_str.replace(".", preset.period_phoneme_substitute)
-            if len(phonemes_str) <= 8 and phonemes_str.endswith("?"):
-                phonemes_str = phonemes_str[:-1] + preset.period_phoneme_substitute
+        phonemes_str = self._normalize_phoneme_punctuation(
+            phonemes_str, preset.period_phoneme_substitute
+        )
 
         base_length_scale = float(
             piper.config.get("inference", {}).get("length_scale", 1.0)
@@ -333,6 +352,17 @@ class TTSEngine:
         length_scale = self.rate_to_length_scale(rate, base_length_scale)
         if len(phonemes_str) <= 8 and rate <= 0:
             length_scale = max(length_scale, base_length_scale * 1.04)
+
+        noise_scale = (
+            float(preset.noise_scale)
+            if preset.noise_scale is not None
+            else _DEFAULT_VITS_NOISE_SCALE
+        )
+        noise_w = (
+            float(preset.noise_w)
+            if preset.noise_w is not None
+            else _DEFAULT_VITS_NOISE_W
+        )
 
         padded_phonemes = " " + phonemes_str
         pmap = getattr(piper, "phoneme_id_map", None)
@@ -350,7 +380,13 @@ class TTSEngine:
                     ids.extend(pmap[ch])
                     ids.extend(pmap["_"])
             ids.extend(pmap["$"])
-            inputs = piper._create_input(ids, length_scale, 0.333, 0.333, 0)
+            inputs = piper._create_input(
+                ids=ids,
+                length_scale=length_scale,
+                noise_w=noise_w,
+                noise_scale=noise_scale,
+                sid=0,
+            )
             raw_samples = piper.sess.run(None, inputs)[0].squeeze((0, 1)).squeeze()
             samples = np.asarray(raw_samples, dtype=np.float32)
             sample_rate = int(piper.sample_rate)
@@ -359,8 +395,8 @@ class TTSEngine:
                 padded_phonemes,
                 is_phonemes=True,
                 length_scale=length_scale,
-                noise_scale=0.333,
-                noise_w=0.333,
+                noise_scale=noise_scale,
+                noise_w=noise_w,
             )
 
         processed = apply_voice_dsp(
@@ -370,7 +406,13 @@ class TTSEngine:
         )
 
         unscaled_pcm = np.clip(processed * 32767.0, -32768, 32767).astype(np.int16)
-        trimmed_pcm = self.trim_pcm_silence(unscaled_pcm, int(sample_rate))
+        trimmed_pcm = self.trim_pcm_silence(
+            unscaled_pcm,
+            int(sample_rate),
+            threshold=120,
+            margin_ms=25.0,
+            tail_margin_ms=110.0,
+        )
 
         vol_factor = max(0.0, min(1.0, float(volume) / 100.0))
         if vol_factor < 1.0:
@@ -418,7 +460,7 @@ class TTSEngine:
                 padded_pcm[-fade_samples:].astype(np.float32) * fade_curve
             ).astype(np.int16)
         lead_silence = np.zeros(max(1, int(sample_rate * 0.05)), dtype=np.int16)
-        tail_silence = np.zeros(max(1, int(sample_rate * 0.07)), dtype=np.int16)
+        tail_silence = np.zeros(max(1, int(sample_rate * 0.16)), dtype=np.int16)
         playback_pcm = np.concatenate([lead_silence, padded_pcm, tail_silence])
 
         owned_pa = False

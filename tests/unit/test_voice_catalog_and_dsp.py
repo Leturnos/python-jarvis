@@ -97,8 +97,14 @@ def test_apply_dsp_handles_empty_and_silent_buffers():
 def test_sage_preset_substitutes_vocalized_period_token():
     from core.audio.voice_catalog import get_voice_preset
 
-    assert get_voice_preset("piper_sage").period_phoneme_substitute == ":"
-    assert get_voice_preset("piper_faber").period_phoneme_substitute is None
+    sage = get_voice_preset("piper_sage")
+    faber = get_voice_preset("piper_faber")
+    assert sage.period_phoneme_substitute == ":"
+    assert sage.noise_scale == 0.55
+    assert sage.noise_w == 0.50
+    assert faber.period_phoneme_substitute is None
+    assert faber.noise_scale is None
+    assert faber.noise_w is None
 
 
 def test_settings_tab_phrase_kits_and_voice_selector_ui():

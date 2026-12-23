@@ -582,3 +582,151 @@ def test_speech_queue_items_carry_generation_and_voice_override_tuple():
     assert gen == engine._queue_generation
     assert text == "Teste"
     assert voice_override == "friday_mk50"
+
+
+def test_trim_pcm_silence_supports_asymmetric_tail_margin_and_soft_threshold():
+    sample_rate = 1000  # 1 sample == 1 ms
+    lead = np.zeros(200, dtype=np.int16)
+    speech = np.full(100, 3000, dtype=np.int16)
+    quiet_ending = np.full(40, 160, dtype=np.int16)  # soft Portuguese final syllable
+    tail = np.zeros(300, dtype=np.int16)
+    pcm = np.concatenate([lead, speech, quiet_ending, tail])
+
+    trimmed = TTSEngine.trim_pcm_silence(
+        pcm,
+        sample_rate=sample_rate,
+        threshold=120,
+        margin_ms=25.0,
+        tail_margin_ms=110.0,
+    )
+    # 25 lead + 100 speech + 40 quiet_ending + 110 trailing = 275 samples
+    assert trimmed.size == 275
+    assert np.all(trimmed[:25] == 0)
+    assert np.all(trimmed[125:165] == 160)
+    assert np.all(trimmed[165:] == 0)
+
+    # Default threshold (120) also retains amplitude-160 soft endings
+    default_trimmed = TTSEngine.trim_pcm_silence(pcm, sample_rate=sample_rate)
+    assert np.any(default_trimmed == 160)
+
+
+def test_play_pcm_int16_appends_160ms_tail_silence():
+    cfg = {"tts": {"voice_keyword": "maria"}}
+    with patch("core.audio.tts_engine.threading.Thread"):
+        engine = TTSEngine(cfg)
+
+    pa = MagicMock()
+    stream = MagicMock()
+    stream.get_output_latency.return_value = 0.01
+    pa.open.return_value = stream
+
+    sample_rate = 1000
+    pcm = np.full(100, 1000, dtype=np.int16)
+    engine._play_pcm_int16(pcm, sample_rate, pa=pa)
+
+    written_bytes = b"".join(call.args[0] for call in stream.write.call_args_list)
+    written_samples = np.frombuffer(written_bytes, dtype=np.int16)
+    # 50ms lead + 100ms speech + 160ms tail = 310 samples
+    assert written_samples.size == 310
+    assert np.all(written_samples[-160:] == 0)
+
+
+def test_synthesize_neural_normalizes_all_sage_endings_and_uses_preset_noise():
+    cfg = {"tts": {"voice_keyword": "maria"}}
+    with patch("core.audio.tts_engine.threading.Thread"):
+        engine = TTSEngine(cfg)
+
+    fake_piper = MagicMock()
+    fake_piper.config = {
+        "espeak": {"voice": "pt-br"},
+        "inference": {"length_scale": 1.0, "noise_scale": 0.667, "noise_w": 0.8},
+    }
+    fake_piper.phoneme_id_map = None
+    fake_piper.create.return_value = (np.zeros(200, dtype=np.float32), 22050)
+
+    cases = [
+        ("prˈõtu!", " prˈõtu:"),
+        ("podɛɾˈia ʁepeˈtʃi, seɲˈoɾ?", " podɛɾˈia ʁepeˈtʃi, seɲˈoɾ:"),
+        ("awˈaɾdu...", " awˈaɾdu:"),
+        ("awˈaɾdu…", " awˈaɾdu:"),
+        ("kõkluˈidu", " kõkluˈidu:"),
+        ("ˈɔla, tˈudu bˈẽj.", " ˈɔla, tˈudu bˈẽj:"),
+        ("ˈɔla,", " ˈɔla,"),
+        ("ˈɔla;", " ˈɔla;"),
+        ("prˈõtu! ", " prˈõtu:"),
+    ]
+    with (
+        patch.object(
+            engine.voice_manager,
+            "get_model_paths",
+            return_value=(Path("sage.onnx"), Path("sage.onnx.json")),
+        ),
+        patch.object(engine, "_get_or_load_piper", return_value=fake_piper),
+        patch(
+            "core.audio.tts_engine.apply_voice_dsp",
+            side_effect=lambda s, _sr, _p: s,
+        ),
+    ):
+        for raw_phonemes, expected_padded in cases:
+            with patch("core.audio.tts_engine.phonemize", return_value=raw_phonemes):
+                engine._synthesize_neural("texto", "piper_sage", rate=0, volume=100)
+            call_args, call_kwargs = fake_piper.create.call_args
+            assert call_args[0] == expected_padded
+            assert call_kwargs["noise_scale"] == 0.55
+            assert call_kwargs["noise_w"] == 0.50
+
+        # Non-Sage voice keeps default 0.333/0.333 and untouched punctuation
+        with patch("core.audio.tts_engine.phonemize", return_value="prˈõtu!"):
+            engine._synthesize_neural("Pronto!", "piper_faber", rate=0, volume=100)
+        call_args, call_kwargs = fake_piper.create.call_args
+        assert call_args[0] == " prˈõtu!"
+        assert call_kwargs["noise_scale"] == 0.333
+        assert call_kwargs["noise_w"] == 0.333
+
+        # Direct ONNX fast-path: bind real Piper._create_input to verify actual scales tensor
+        # order [noise_scale, length_scale, noise_w] and end-to-end soft tail trimming.
+        from piper_onnx import Piper
+
+        sample_rate = 1000
+        waveform = np.concatenate(
+            [
+                np.zeros(200, dtype=np.float32),
+                np.full(100, 0.5, dtype=np.float32),
+                np.full(40, 160.0 / 32767.0, dtype=np.float32),
+                np.zeros(300, dtype=np.float32),
+            ]
+        )
+        fast_piper = MagicMock()
+        fast_piper.config = {
+            "espeak": {"voice": "pt-br"},
+            "inference": {"length_scale": 1.0},
+        }
+        fast_piper.phoneme_id_map = {
+            "^": [1],
+            "_": [0],
+            "$": [2],
+            " ": [3],
+            "a": [14],
+            ":": [11],
+        }
+        fast_piper.sample_rate = sample_rate
+        fast_piper.sess_inputs_names = []
+        fast_piper._create_input = Piper._create_input.__get__(fast_piper, Piper)
+        fast_piper.sess.run.return_value = [waveform.reshape(1, 1, -1)]
+
+        with (
+            patch.object(engine, "_get_or_load_piper", return_value=fast_piper),
+            patch("core.audio.tts_engine.phonemize", return_value="a!"),
+        ):
+            synth_result = engine._synthesize_neural(
+                "A!", "piper_sage", rate=0, volume=100
+            )
+        assert synth_result is not None
+        pcm_out, sr_out = synth_result
+        assert sr_out == sample_rate
+        # 25ms lead + 100ms speech + 40ms soft ending + 110ms tail margin = 275 samples
+        assert pcm_out.size == 275
+
+        sess_inputs = fast_piper.sess.run.call_args[0][1]
+        assert 11 in sess_inputs["input"][0].tolist()
+        assert np.allclose(sess_inputs["scales"], [0.55, 1.04, 0.50])
