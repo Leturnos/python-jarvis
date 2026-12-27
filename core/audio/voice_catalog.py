@@ -85,6 +85,10 @@ class VoicePreset:
     # or abrupt endings as audible bursts; normalizing them to a cleanly-decaying
     # token avoids clipped endings.
     period_phoneme_substitute: str | None = None
+    # Optional pre-phonemized warm-up carrier (e.g. "ɔkˈeɪ:") prepended before
+    # synthesis to stabilize BOS onset on small checkpoints, then stripped via its
+    # post-carrier silence valley before playback.
+    leading_carrier_phonemes: str | None = None
     # Optional per-voice VITS inference noise overrides (defaults to 0.333 when None).
     noise_scale: float | None = None
     noise_w: float | None = None
@@ -228,9 +232,10 @@ VOICE_CATALOG: tuple[VoicePreset, ...] = (
         dsp_profile="natural",
         sample_text="Mantenha a calma. Estou pronta para ajudar no seu fluxo de trabalho.",
         model_asset=MODEL_ASSETS["sage"],
-        period_phoneme_substitute=":",
-        noise_scale=0.55,
-        noise_w=0.50,
+        period_phoneme_substitute=",",
+        leading_carrier_phonemes="ɔkˈeɪ:",
+        noise_scale=0.333,
+        noise_w=0.333,
     ),
     VoicePreset(
         voice_id="piper_faber",

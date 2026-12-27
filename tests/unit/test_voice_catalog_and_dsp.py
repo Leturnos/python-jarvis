@@ -99,10 +99,12 @@ def test_sage_preset_substitutes_vocalized_period_token():
 
     sage = get_voice_preset("piper_sage")
     faber = get_voice_preset("piper_faber")
-    assert sage.period_phoneme_substitute == ":"
-    assert sage.noise_scale == 0.55
-    assert sage.noise_w == 0.50
+    assert sage.period_phoneme_substitute == ","
+    assert sage.leading_carrier_phonemes == "ɔkˈeɪ:"
+    assert sage.noise_scale == 0.333
+    assert sage.noise_w == 0.333
     assert faber.period_phoneme_substitute is None
+    assert faber.leading_carrier_phonemes is None
     assert faber.noise_scale is None
     assert faber.noise_w is None
 

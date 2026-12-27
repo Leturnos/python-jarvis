@@ -180,6 +180,102 @@ class TTSEngine:
             normalized = f"{normalized}{substitute}"
         return normalized
 
+    @staticmethod
+    def strip_leading_carrier(
+        pcm_int16: NDArray[np.int16],
+        sample_rate: int,
+        length_scale: float = 1.0,
+    ) -> NDArray[np.int16] | None:
+        """Strips a prepended warm-up carrier word by locating the post-carrier silence valley.
+
+        Returns the sliced PCM starting right before the real utterance, or None if no
+        reliable silence boundary is found (signaling caller to synthesize without carrier).
+        """
+        if pcm_int16.size == 0 or sample_rate <= 0:
+            return None
+
+        step = max(1, int(round(sample_rate * 0.01)))  # 10ms frames
+        n_frames = pcm_int16.size // step
+        if n_frames < 20:
+            return None
+
+        trimmed_len = n_frames * step
+        frames = np.abs(
+            pcm_int16[:trimmed_len].reshape(n_frames, step).astype(np.int32)
+        )
+        env = frames.max(axis=1)
+
+        loud_frames = np.flatnonzero(env > 3000)
+        if loud_frames.size == 0:
+            return None
+
+        scale = max(0.55, float(length_scale))
+        first_loud = int(loud_frames[0])
+        # Skip carrier internal vowel/consonant dip (~150ms * scale)
+        start_search = first_loud + int(round(15 * scale))
+        max_cut = min(n_frames - 8, first_loud + int(round(105 * scale)))
+        if start_search >= max_cut:
+            return None
+
+        quiet_run = 0
+        valley_start = -1
+        for f in range(start_search, max_cut):
+            if int(env[f]) < 300:
+                if quiet_run == 0:
+                    valley_start = f
+                quiet_run += 1
+            else:
+                if quiet_run >= 3:
+                    cut_frame = max(valley_start, f - 2)
+                    return pcm_int16[cut_frame * step :]
+                quiet_run = 0
+
+        return None
+
+    @staticmethod
+    def _run_piper_inference(
+        piper: Any,
+        phonemes_str: str,
+        length_scale: float,
+        noise_scale: float,
+        noise_w: float,
+    ) -> tuple[NDArray[np.float32], int]:
+        """Runs Piper ONNX inference using the official [BOS, PAD, ..., EOS] token sequence."""
+        pmap = getattr(piper, "phoneme_id_map", None)
+        if (
+            isinstance(pmap, dict)
+            and "^" in pmap
+            and "_" in pmap
+            and "$" in pmap
+            and hasattr(piper, "_create_input")
+            and hasattr(piper, "sess")
+        ):
+            ids: list[int] = list(pmap["^"])
+            ids.extend(pmap["_"])
+            for ch in phonemes_str:
+                if ch in pmap:
+                    ids.extend(pmap[ch])
+                    ids.extend(pmap["_"])
+            ids.extend(pmap["$"])
+            inputs = piper._create_input(
+                ids=ids,
+                length_scale=length_scale,
+                noise_w=noise_w,
+                noise_scale=noise_scale,
+                sid=0,
+            )
+            raw_samples = piper.sess.run(None, inputs)[0].squeeze((0, 1)).squeeze()
+            return np.asarray(raw_samples, dtype=np.float32), int(piper.sample_rate)
+
+        samples, sample_rate = piper.create(
+            phonemes_str,
+            is_phonemes=True,
+            length_scale=length_scale,
+            noise_scale=noise_scale,
+            noise_w=noise_w,
+        )
+        return np.asarray(samples, dtype=np.float32), int(sample_rate)
+
     def _warm_espeak_if_needed(self, espeak_voice: str = "pt-br") -> None:
         """Initializes the espeak-ng native library once to avoid first-utterance cold delay."""
         if self._espeak_warmed:
@@ -364,53 +460,50 @@ class TTSEngine:
             else _DEFAULT_VITS_NOISE_W
         )
 
-        padded_phonemes = " " + phonemes_str
-        pmap = getattr(piper, "phoneme_id_map", None)
-        if (
-            isinstance(pmap, dict)
-            and "^" in pmap
-            and "_" in pmap
-            and "$" in pmap
-            and hasattr(piper, "_create_input")
-            and hasattr(piper, "sess")
-        ):
-            ids: list[int] = list(pmap["^"])
-            for ch in padded_phonemes:
-                if ch in pmap:
-                    ids.extend(pmap[ch])
-                    ids.extend(pmap["_"])
-            ids.extend(pmap["$"])
-            inputs = piper._create_input(
-                ids=ids,
+        carrier = preset.leading_carrier_phonemes
+        if carrier:
+            samples, sample_rate = self._run_piper_inference(
+                piper,
+                f"{carrier} {phonemes_str}",
                 length_scale=length_scale,
-                noise_w=noise_w,
                 noise_scale=noise_scale,
-                sid=0,
+                noise_w=noise_w,
             )
-            raw_samples = piper.sess.run(None, inputs)[0].squeeze((0, 1)).squeeze()
-            samples = np.asarray(raw_samples, dtype=np.float32)
-            sample_rate = int(piper.sample_rate)
+            processed = apply_voice_dsp(samples, sample_rate, preset.dsp_profile)
+            carrier_pcm = np.clip(processed * 32767.0, -32768, 32767).astype(np.int16)
+            stripped_pcm = self.strip_leading_carrier(
+                carrier_pcm, sample_rate, length_scale=length_scale
+            )
+            if stripped_pcm is not None:
+                unscaled_pcm = stripped_pcm
+            else:
+                samples, sample_rate = self._run_piper_inference(
+                    piper,
+                    phonemes_str,
+                    length_scale=length_scale,
+                    noise_scale=noise_scale,
+                    noise_w=noise_w,
+                )
+                processed = apply_voice_dsp(samples, sample_rate, preset.dsp_profile)
+                unscaled_pcm = np.clip(processed * 32767.0, -32768, 32767).astype(
+                    np.int16
+                )
         else:
-            samples, sample_rate = piper.create(
-                padded_phonemes,
-                is_phonemes=True,
+            samples, sample_rate = self._run_piper_inference(
+                piper,
+                phonemes_str,
                 length_scale=length_scale,
                 noise_scale=noise_scale,
                 noise_w=noise_w,
             )
+            processed = apply_voice_dsp(samples, sample_rate, preset.dsp_profile)
+            unscaled_pcm = np.clip(processed * 32767.0, -32768, 32767).astype(np.int16)
 
-        processed = apply_voice_dsp(
-            np.asarray(samples, dtype=np.float32),
-            int(sample_rate),
-            preset.dsp_profile,
-        )
-
-        unscaled_pcm = np.clip(processed * 32767.0, -32768, 32767).astype(np.int16)
         trimmed_pcm = self.trim_pcm_silence(
             unscaled_pcm,
             int(sample_rate),
             threshold=120,
-            margin_ms=25.0,
+            margin_ms=40.0,
             tail_margin_ms=110.0,
         )
 
@@ -445,12 +538,18 @@ class TTSEngine:
         if pcm_int16.size == 0:
             return
 
-        # Lead with a brief silence and short fade-in/fade-out, plus a compact
-        # trailing drain margin so Windows audio hardware finishes cleanly without clicks.
+        # Lead with silence (longer on cold stream open so Windows/Bluetooth audio
+        # hardware finishes waking up before the first syllable) and smooth fades,
+        # plus trailing drain silence to avoid clipped endings.
+        is_cold_stream = (
+            pa is None
+            or self._output_stream is None
+            or self._output_stream_rate != sample_rate
+        )
         padded_pcm = pcm_int16.copy()
         fade_samples = min(padded_pcm.size, max(1, int(sample_rate * 0.015)))
         if padded_pcm.size > fade_samples * 2:
-            fade_in_samples = max(1, int(sample_rate * 0.005))
+            fade_in_samples = max(1, int(sample_rate * 0.008))
             fade_in = np.linspace(0.0, 1.0, fade_in_samples, dtype=np.float32)
             padded_pcm[:fade_in_samples] = (
                 padded_pcm[:fade_in_samples].astype(np.float32) * fade_in
@@ -459,7 +558,10 @@ class TTSEngine:
             padded_pcm[-fade_samples:] = (
                 padded_pcm[-fade_samples:].astype(np.float32) * fade_curve
             ).astype(np.int16)
-        lead_silence = np.zeros(max(1, int(sample_rate * 0.05)), dtype=np.int16)
+        lead_silence_sec = 0.14 if is_cold_stream else 0.04
+        lead_silence = np.zeros(
+            max(1, int(sample_rate * lead_silence_sec)), dtype=np.int16
+        )
         tail_silence = np.zeros(max(1, int(sample_rate * 0.16)), dtype=np.int16)
         playback_pcm = np.concatenate([lead_silence, padded_pcm, tail_silence])
 

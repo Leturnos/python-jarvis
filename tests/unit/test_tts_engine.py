@@ -610,7 +610,7 @@ def test_trim_pcm_silence_supports_asymmetric_tail_margin_and_soft_threshold():
     assert np.any(default_trimmed == 160)
 
 
-def test_play_pcm_int16_appends_160ms_tail_silence():
+def test_play_pcm_int16_uses_140ms_cold_lead_40ms_warm_lead_and_160ms_tail():
     cfg = {"tts": {"voice_keyword": "maria"}}
     with patch("core.audio.tts_engine.threading.Thread"):
         engine = TTSEngine(cfg)
@@ -622,13 +622,43 @@ def test_play_pcm_int16_appends_160ms_tail_silence():
 
     sample_rate = 1000
     pcm = np.full(100, 1000, dtype=np.int16)
-    engine._play_pcm_int16(pcm, sample_rate, pa=pa)
 
-    written_bytes = b"".join(call.args[0] for call in stream.write.call_args_list)
-    written_samples = np.frombuffer(written_bytes, dtype=np.int16)
-    # 50ms lead + 100ms speech + 160ms tail = 310 samples
-    assert written_samples.size == 310
-    assert np.all(written_samples[-160:] == 0)
+    # First call (cold stream open): 140ms lead + 100ms speech + 160ms tail = 400 samples
+    engine._play_pcm_int16(pcm, sample_rate, pa=pa)
+    cold_bytes = b"".join(call.args[0] for call in stream.write.call_args_list)
+    cold_samples = np.frombuffer(cold_bytes, dtype=np.int16)
+    assert cold_samples.size == 400
+    assert np.all(cold_samples[:140] == 0)
+    assert np.all(cold_samples[-160:] == 0)
+
+    # Second call (warm reused stream): 40ms lead + 100ms speech + 160ms tail = 300 samples
+    stream.write.reset_mock()
+    engine._play_pcm_int16(pcm, sample_rate, pa=pa)
+    warm_bytes = b"".join(call.args[0] for call in stream.write.call_args_list)
+    warm_samples = np.frombuffer(warm_bytes, dtype=np.int16)
+    assert warm_samples.size == 300
+    assert np.all(warm_samples[:40] == 0)
+    assert np.all(warm_samples[-160:] == 0)
+
+
+def test_strip_leading_carrier_slices_after_silence_valley_and_falls_back():
+    sr = 1000  # 10 samples == 10ms frame
+    lead = np.zeros(50, dtype=np.int16)
+    carrier = np.full(350, 12000, dtype=np.int16)  # 50..400ms
+    valley = np.zeros(80, dtype=np.int16)  # 400..480ms
+    utterance = np.full(300, 9000, dtype=np.int16)  # 480..780ms
+    pcm = np.concatenate([lead, carrier, valley, utterance])
+
+    sliced = TTSEngine.strip_leading_carrier(pcm, sample_rate=sr, length_scale=1.0)
+    assert sliced is not None
+    # Cuts ~20ms before utterance onset (460ms), keeping 20ms valley + 300ms utterance = 320 samples
+    assert sliced.size == 320
+    assert np.all(sliced[:20] == 0)
+    assert np.all(sliced[20:] == 9000)
+
+    # Without a clean silence valley, returns None so caller falls back safely without leaking carrier
+    continuous = np.full(700, 12000, dtype=np.int16)
+    assert TTSEngine.strip_leading_carrier(continuous, sample_rate=sr) is None
 
 
 def test_synthesize_neural_normalizes_all_sage_endings_and_uses_preset_noise():
@@ -636,24 +666,37 @@ def test_synthesize_neural_normalizes_all_sage_endings_and_uses_preset_noise():
     with patch("core.audio.tts_engine.threading.Thread"):
         engine = TTSEngine(cfg)
 
+    # Waveform containing a carrier burst + silence valley + real utterance
+    sr = 1000
+    carrier_plus_utterance = np.concatenate(
+        [
+            np.zeros(50, dtype=np.float32),
+            np.full(350, 0.5, dtype=np.float32),
+            np.zeros(80, dtype=np.float32),
+            np.full(100, 0.5, dtype=np.float32),
+            np.full(40, 160.0 / 32767.0, dtype=np.float32),
+            np.zeros(300, dtype=np.float32),
+        ]
+    )
+
     fake_piper = MagicMock()
     fake_piper.config = {
         "espeak": {"voice": "pt-br"},
         "inference": {"length_scale": 1.0, "noise_scale": 0.667, "noise_w": 0.8},
     }
     fake_piper.phoneme_id_map = None
-    fake_piper.create.return_value = (np.zeros(200, dtype=np.float32), 22050)
+    fake_piper.create.return_value = (carrier_plus_utterance, sr)
 
     cases = [
-        ("prˈõtu!", " prˈõtu:"),
-        ("podɛɾˈia ʁepeˈtʃi, seɲˈoɾ?", " podɛɾˈia ʁepeˈtʃi, seɲˈoɾ:"),
-        ("awˈaɾdu...", " awˈaɾdu:"),
-        ("awˈaɾdu…", " awˈaɾdu:"),
-        ("kõkluˈidu", " kõkluˈidu:"),
-        ("ˈɔla, tˈudu bˈẽj.", " ˈɔla, tˈudu bˈẽj:"),
-        ("ˈɔla,", " ˈɔla,"),
-        ("ˈɔla;", " ˈɔla;"),
-        ("prˈõtu! ", " prˈõtu:"),
+        ("prˈõtu!", "ɔkˈeɪ: prˈõtu,"),
+        ("podɛɾˈia ʁepeˈtʃi, seɲˈoɾ?", "ɔkˈeɪ: podɛɾˈia ʁepeˈtʃi, seɲˈoɾ,"),
+        ("awˈaɾdu...", "ɔkˈeɪ: awˈaɾdu,"),
+        ("awˈaɾdu…", "ɔkˈeɪ: awˈaɾdu,"),
+        ("kõkluˈidu", "ɔkˈeɪ: kõkluˈidu,"),
+        ("ˈɔla, tˈudu bˈẽj.", "ɔkˈeɪ: ˈɔla, tˈudu bˈẽj,"),
+        ("ˈɔla,", "ɔkˈeɪ: ˈɔla,"),
+        ("ˈɔla;", "ɔkˈeɪ: ˈɔla;"),
+        ("prˈõtu! ", "ɔkˈeɪ: prˈõtu,"),
     ]
     with (
         patch.object(
@@ -667,35 +710,38 @@ def test_synthesize_neural_normalizes_all_sage_endings_and_uses_preset_noise():
             side_effect=lambda s, _sr, _p: s,
         ),
     ):
-        for raw_phonemes, expected_padded in cases:
+        for raw_phonemes, expected_phonemes in cases:
             with patch("core.audio.tts_engine.phonemize", return_value=raw_phonemes):
                 engine._synthesize_neural("texto", "piper_sage", rate=0, volume=100)
             call_args, call_kwargs = fake_piper.create.call_args
-            assert call_args[0] == expected_padded
-            assert call_kwargs["noise_scale"] == 0.55
-            assert call_kwargs["noise_w"] == 0.50
+            assert call_args[0] == expected_phonemes
+            assert call_kwargs["noise_scale"] == 0.333
+            assert call_kwargs["noise_w"] == 0.333
 
-        # Non-Sage voice keeps default 0.333/0.333 and untouched punctuation
+        # Fallback safety: if carrier valley is not detected, re-synthesizes cleanly without carrier
+        fake_piper.create.reset_mock()
+        fake_piper.create.return_value = (np.full(500, 0.5, dtype=np.float32), sr)
+        with patch("core.audio.tts_engine.phonemize", return_value="prˈõtu!"):
+            engine._synthesize_neural("Pronto!", "piper_sage", rate=0, volume=100)
+        assert fake_piper.create.call_count == 2
+        assert fake_piper.create.call_args_list[0].args[0] == "ɔkˈeɪ: prˈõtu,"
+        assert fake_piper.create.call_args_list[1].args[0] == "prˈõtu,"
+
+        # Non-Sage voice keeps default 0.333/0.333, untouched punctuation, and no carrier
+        fake_piper.create.reset_mock()
+        fake_piper.create.return_value = (np.zeros(200, dtype=np.float32), 22050)
         with patch("core.audio.tts_engine.phonemize", return_value="prˈõtu!"):
             engine._synthesize_neural("Pronto!", "piper_faber", rate=0, volume=100)
         call_args, call_kwargs = fake_piper.create.call_args
-        assert call_args[0] == " prˈõtu!"
+        assert call_args[0] == "prˈõtu!"
         assert call_kwargs["noise_scale"] == 0.333
         assert call_kwargs["noise_w"] == 0.333
 
-        # Direct ONNX fast-path: bind real Piper._create_input to verify actual scales tensor
-        # order [noise_scale, length_scale, noise_w] and end-to-end soft tail trimming.
+        # Direct ONNX fast-path: bind real Piper._create_input to verify official BOS+PAD
+        # token sequence [1, 0, ..., 2], actual scales tensor [noise_scale, length_scale, noise_w],
+        # carrier stripping, and end-to-end 40ms lead + 110ms tail margins.
         from piper_onnx import Piper
 
-        sample_rate = 1000
-        waveform = np.concatenate(
-            [
-                np.zeros(200, dtype=np.float32),
-                np.full(100, 0.5, dtype=np.float32),
-                np.full(40, 160.0 / 32767.0, dtype=np.float32),
-                np.zeros(300, dtype=np.float32),
-            ]
-        )
         fast_piper = MagicMock()
         fast_piper.config = {
             "espeak": {"voice": "pt-br"},
@@ -706,13 +752,19 @@ def test_synthesize_neural_normalizes_all_sage_endings_and_uses_preset_noise():
             "_": [0],
             "$": [2],
             " ": [3],
-            "a": [14],
+            "ɔ": [100],
+            "k": [23],
+            "ˈ": [120],
+            "e": [18],
+            "ɪ": [74],
             ":": [11],
+            ",": [8],
+            "a": [14],
         }
-        fast_piper.sample_rate = sample_rate
+        fast_piper.sample_rate = sr
         fast_piper.sess_inputs_names = []
         fast_piper._create_input = Piper._create_input.__get__(fast_piper, Piper)
-        fast_piper.sess.run.return_value = [waveform.reshape(1, 1, -1)]
+        fast_piper.sess.run.return_value = [carrier_plus_utterance.reshape(1, 1, -1)]
 
         with (
             patch.object(engine, "_get_or_load_piper", return_value=fast_piper),
@@ -723,10 +775,34 @@ def test_synthesize_neural_normalizes_all_sage_endings_and_uses_preset_noise():
             )
         assert synth_result is not None
         pcm_out, sr_out = synth_result
-        assert sr_out == sample_rate
-        # 25ms lead + 100ms speech + 40ms soft ending + 110ms tail margin = 275 samples
-        assert pcm_out.size == 275
+        assert sr_out == sr
+        # Carrier stripped -> 20ms valley (clamped by 40ms lead) + 100ms speech + 40ms soft ending + 110ms tail = 270 samples
+        assert pcm_out.size == 270
 
         sess_inputs = fast_piper.sess.run.call_args[0][1]
-        assert 11 in sess_inputs["input"][0].tolist()
-        assert np.allclose(sess_inputs["scales"], [0.55, 1.04, 0.50])
+        # Official BOS+PAD + carrier 'ɔkˈeɪ: ' + 'a,' + EOS
+        expected_ids = [
+            1,
+            0,
+            100,
+            0,
+            23,
+            0,
+            120,
+            0,
+            18,
+            0,
+            74,
+            0,
+            11,
+            0,
+            3,
+            0,
+            14,
+            0,
+            8,
+            0,
+            2,
+        ]
+        assert sess_inputs["input"][0].tolist() == expected_ids
+        assert np.allclose(sess_inputs["scales"], [0.333, 1.04, 0.333])
