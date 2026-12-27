@@ -1,6 +1,6 @@
 [project]
 name = "python-jarvis"
-version = "1.0.0"
+version = "1.1.0"
 description = "Assistente de voz minimalista para Windows focado em automação de terminal e sistema"
 readme = "README.md"
 requires-python = ">=3.13"

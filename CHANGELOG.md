@@ -5,6 +5,16 @@ All notable changes to **Python Jarvis** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-26
+
+### Added
+- **Local-First Spotify Playlist Routing & Tiered Playback Resolution:** Added a pre-LLM local playlist gate (`MediaIntentProcessor.match_local_playlist`) and tiered Spotify search/playback resolution (`core/media/spotify.py`) that matches curated playlists in `playlists.json` (by key, alias, or genre) locally before consulting the LLM, performs direct Spotify search for artists/tracks/albums, and falls back to Liked Songs (`spotify:collection:tracks`) when no match or playback target is available.
+
+### Fixed
+- **Media Resolver & Music Query Preservation:** Narrowed media fuzzy matching in `IntentResolver` so music playback queries (e.g., genres, playlists, artists) are preserved for the local playlist gate and media pipeline instead of collapsing into generic media commands.
+- **Neural TTS Onset & Ending Stabilization (Piper / Sage):** Aligned Piper ONNX phoneme input sequences with the official `[BOS, PAD, ..., EOS]` layout, added per-voice VITS noise overrides (`noise_scale`/`noise_w`), expanded sentence-ending punctuation normalization and silence-trim/tail margins, added adaptive cold/warm playback lead silence (`140ms`/`40ms`), and introduced a pre-phonemized warm-up carrier (`leading_carrier_phonemes` + `strip_leading_carrier`) for the `piper_sage` voice to eliminate clipped openings and endings.
+- **Windows Autostart Override Handling:** Respected and cleared Windows `StartupApproved\Run` disabled overrides so re-enabling Jarvis autostart reliably takes effect on Windows 10/11.
+
 ## [1.0.0] - 2026-12-05
 
 ### Added
